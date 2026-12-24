@@ -12,13 +12,19 @@ export class AppController {
   }
 
   @Get('dashboard')
-  dashboard(@Headers('x-tenant-id') tenantId: string) {
-    return this.appService.dashboard(tenantId);
+  dashboard(
+    @Headers('x-tenant-id') tenantId: string,
+    @Query('range') range = 'year',
+  ) {
+    return this.appService.dashboard(tenantId, range);
   }
 
   @Get('students')
-  students(@Headers('x-tenant-id') tenantId: string) {
-    return this.appService.students(tenantId);
+  students(
+    @Headers('x-tenant-id') tenantId: string,
+    @Query() query: Record<string, string>,
+  ) {
+    return this.appService.students(tenantId, query);
   }
 
   @Post('students')
@@ -50,8 +56,9 @@ export class AppController {
   convertLead(
     @Headers('x-tenant-id') tenantId: string,
     @Param('id') id: string,
+    @Body() body: Record<string, unknown>,
   ) {
-    return this.appService.convertLead(tenantId, id);
+    return this.appService.convertLead(tenantId, id, body);
   }
 
   @Get('packages')
@@ -190,8 +197,10 @@ export class AppController {
   report(
     @Headers('x-tenant-id') tenantId: string,
     @Query('month') month?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
   ) {
-    return this.appService.report(tenantId, month ?? '');
+    return this.appService.report(tenantId, month ?? '', startDate, endDate);
   }
 
   @Get('tenants/current')
@@ -211,9 +220,11 @@ export class AppController {
   async monthlyXlsx(
     @Headers('x-tenant-id') tenantId: string,
     @Query('month') month: string,
+    @Query('startDate') startDate: string,
+    @Query('endDate') endDate: string,
     @Res() response: Response,
   ) {
-    const buffer = await this.appService.monthlyXlsx(tenantId, month ?? '');
+    const buffer = await this.appService.monthlyXlsx(tenantId, month ?? '', startDate, endDate);
     response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     response.setHeader('Content-Disposition', 'attachment; filename="monthly-billing-report.xlsx"');
     response.send(buffer);

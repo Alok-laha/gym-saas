@@ -102,8 +102,11 @@ model Student {
   name           String
   phone          String
   photo          String?
+  gender         String?
+  age            Int?
   status         StudentStatus @default(LEAD)
   joinedOn       DateTime?
+  lastPaidAt     DateTime?
   interest       String?
   followUpOn     DateTime?
   notes          String?
