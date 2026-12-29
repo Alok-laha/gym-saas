@@ -5,25 +5,28 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import Image from "next/image";
 import {
-  Activity, BarChart3, Bell, ChevronDown, CircleDollarSign, Dumbbell,
-  LayoutDashboard, Menu, Package, Receipt,
-  Search, Settings, Users, UserPlus, WalletCards, X,
+  Activity, BarChart3, CircleDollarSign, Dumbbell,
+  LayoutDashboard, Menu, Package, Pencil, Receipt,
+  Search, Settings, Trash2, Users, UserPlus, WalletCards, X,
+  CalendarClock, RefreshCw,
 } from "lucide-react";
 import {
   Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 
-import { api, API_URL, TENANT_ID } from "@/lib/api";
+import { api, apiFetch } from "@/lib/api";
 import { useDebouncedValue } from "@/lib/useDebouncedValue";
 import { ConfirmDialog, FormField, Modal } from "@/components/forms";
+import Landing from "@/components/landing";
 
-type Section = "Dashboard" | "Students" | "Future leads" | "Packages" | "Billing" | "Earnings" | "Expenses" | "Equipment" | "Reports" | "Settings";
+type Section = "Dashboard" | "Students" | "Future leads" | "Packages" | "Memberships" | "Billing" | "Earnings" | "Expenses" | "Equipment" | "Reports" | "Settings";
 
 const sectionSlug: Record<Section, string> = {
   Dashboard: "dashboard",
   Students: "students",
   "Future leads": "future-leads",
   Packages: "packages",
+  Memberships: "memberships",
   Billing: "billing",
   Earnings: "earnings",
   Expenses: "expenses",
@@ -39,6 +42,7 @@ const nav: Array<{ label: Section; icon: typeof LayoutDashboard }> = [
   { label: "Students", icon: Users },
   { label: "Future leads", icon: UserPlus },
   { label: "Packages", icon: Package },
+  { label: "Memberships", icon: CalendarClock },
   { label: "Billing", icon: Receipt },
   { label: "Earnings", icon: CircleDollarSign },
   { label: "Expenses", icon: WalletCards },
@@ -49,6 +53,33 @@ const nav: Array<{ label: Section; icon: typeof LayoutDashboard }> = [
 
 const formatINR = (value: number) =>
   new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(value);
+
+function todayDateInput() {
+  const date = new Date();
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function dateInputValue(value?: string | Date | null) {
+  if (!value) return todayDateInput();
+  return typeof value === "string" ? value.slice(0, 10) : value.toISOString().slice(0, 10);
+}
+
+function currentMonthInTimezone(timeZone: string) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+  }).formatToParts(new Date());
+  return `${parts.find((part) => part.type === "year")?.value}-${parts.find((part) => part.type === "month")?.value}`;
+}
+
+type SessionUser = {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  tenant: { id: string; name: string; phone: string | null; timezone: string; onboardingCompleted: boolean };
+};
 
 export default function Home() {
   return <Suspense fallback={<div className="loading-screen">Loading gym workspace…</div>}><HomeContent /></Suspense>;
@@ -63,18 +94,42 @@ function HomeContent() {
   const [students, setStudents] = useState<any[]>([]);
   const [tenant, setTenant] = useState<any>(null);
   const [packages, setPackages] = useState<any[]>([]);
+  const [currentUser, setCurrentUser] = useState<SessionUser | null>(null);
+  const [authenticatedPath, setAuthenticatedPath] = useState<string | null>(null);
   const [apiError, setApiError] = useState("");
+
+  useEffect(() => {
+    if (pathname === "/") return;
+    let active = true;
+    api<SessionUser>("/auth/me")
+      .then((user) => {
+        if (!active) return;
+        if (!user.tenant.onboardingCompleted) {
+          router.replace("/onboarding");
+          return;
+        }
+        setCurrentUser(user);
+        setAuthenticatedPath(pathname);
+      })
+      .catch(() => {
+        if (active) router.replace("/login");
+      });
+    return () => { active = false; };
+  }, [pathname, router]);
 
   useEffect(() => {
     const onTenantUpdate = (event: Event) => setTenant((event as CustomEvent).detail);
     const onApiError = (event: Event) => setApiError((event as CustomEvent<string>).detail);
+    const onAuthExpired = () => router.replace("/login");
     window.addEventListener("tenant-updated", onTenantUpdate);
     window.addEventListener("api-error", onApiError);
+    window.addEventListener("auth-expired", onAuthExpired);
     return () => {
       window.removeEventListener("tenant-updated", onTenantUpdate);
       window.removeEventListener("api-error", onApiError);
+      window.removeEventListener("auth-expired", onAuthExpired);
     };
-  }, []);
+  }, [router]);
 
   function navigate(next: Section) {
     const path = `/${sectionSlug[next]}`;
@@ -82,12 +137,13 @@ function HomeContent() {
   }
 
   useEffect(() => {
+    if (pathname === "/" || authenticatedPath !== pathname || !currentUser) return;
     api<{ items: Array<{ id: string; name: string; phone: string; status: string; joinedOn: string | null; enrollments: Array<{ package: { name: string } }> }> }>("/students?status=lead&pageSize=100")
       .then(({ items }) => setStudents(items))
       .catch(() => undefined);
     api<any>("/tenants/current").then(setTenant).catch(() => undefined);
     api<any[]>("/packages").then(setPackages).catch(() => undefined);
-  }, []);
+  }, [pathname, currentUser, authenticatedPath]);
 
   async function addStudent(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -100,6 +156,7 @@ function HomeContent() {
         gender: form.get("gender") || null,
         age: form.get("age") ? Number(form.get("age")) : null,
         packageId: form.get("packageId") || undefined,
+        startDate: form.get("startDate") || undefined,
         lastPaidAt: form.get("lastPaidAt") || null,
         status: section === "Future leads" ? "LEAD" : "ACTIVE",
       }),
@@ -109,6 +166,19 @@ function HomeContent() {
     window.dispatchEvent(new Event("students-changed"));
     setModalOpen(false);
   }
+
+  async function signOut() {
+    try {
+      await api("/auth/logout", { method: "POST" });
+      setCurrentUser(null);
+      router.replace("/");
+    } catch (reason) {
+      setApiError(reason instanceof Error ? reason.message : "Could not sign out. Try again.");
+    }
+  }
+
+  if (pathname === "/") return <Landing />;
+  if (authenticatedPath !== pathname || !currentUser) return <div className="loading-screen">Loading your gym workspace…</div>;
 
   return (
     <main className="min-h-screen bg-[#f3f4f6] text-[#1f2937]">
@@ -130,17 +200,12 @@ function HomeContent() {
             );
           })}
         </nav>
-        <div className="user">
-          <div className="avatar">RK</div>
-          <div><strong>Rahul Kapoor</strong><span>Gym Owner</span></div>
-          <ChevronDown size={16} />
-        </div>
       </aside>
 
       <section className="content">
         <header className="topbar">
           <button className="menu-button" onClick={() => setMenuOpen(true)}><Menu size={20} /></button>
-          <button className="notification" aria-label="Notifications"><Bell size={19} /><span /></button>
+          <div className="topbar-account"><div className="owner-avatar">{currentUser.name.split(/\s+/).map((part)=>part[0]).slice(0,2).join("").toUpperCase()}</div><div className="owner-identity"><strong>{currentUser.name}</strong><span>{currentUser.email}</span></div><button className="secondary signout-button" onClick={signOut}>Sign out</button></div>
         </header>
 
         <div className="page">
@@ -157,6 +222,7 @@ function HomeContent() {
           {section === "Students" && <Students />}
           {section === "Future leads" && <Leads students={students} />}
           {section === "Packages" && <Packages />}
+          {section === "Memberships" && <Memberships />}
           {section === "Billing" && <Billing />}
           {section === "Earnings" && <Earnings />}
           {section === "Expenses" && <Expenses />}
@@ -181,14 +247,18 @@ function HomeContent() {
             <input id="student-age" name="age" type="number" min="1" max="120" step="1" />
           </FormField>
           {section !== "Future leads" && <>
-            <FormField label="Package" htmlFor="new-student-package" hint="A package creates the student's enrollment and invoice.">
-              <select id="new-student-package" name="packageId" required defaultValue=""><option value="" disabled>Select package</option>{packages.filter((pkg)=>!pkg.archived).map((pkg)=><option key={pkg.id} value={pkg.id}>{pkg.name} · {formatINR(Number(pkg.price)-Number(pkg.discount))}</option>)}</select>
+              {packages.filter((pkg)=>!pkg.archived).length === 0 && <div className="package-required" role="note"><strong>Create a package before adding a student.</strong><span>Students need an active package and enrollment.</span><button type="button" className="secondary" onClick={()=>{setModalOpen(false);navigate("Packages");}}>Create a package</button></div>}
+              <FormField label="Package" htmlFor="new-student-package" hint={packages.filter((pkg)=>!pkg.archived).length === 1 ? "Your only active package is selected automatically." : "A package creates the student's enrollment and invoice."}>
+                <select id="new-student-package" name="packageId" required defaultValue={packages.filter((pkg)=>!pkg.archived).length === 1 ? packages.find((pkg)=>!pkg.archived)?.id : ""}><option value="" disabled>Select package</option>{packages.filter((pkg)=>!pkg.archived).map((pkg)=><option key={pkg.id} value={pkg.id}>{pkg.name} · {formatINR(Number(pkg.price)-Number(pkg.discount))}</option>)}</select>
             </FormField>
+              <FormField label="Plan start date" htmlFor="new-student-start-date" hint="The plan end date is calculated from this date.">
+                <input id="new-student-start-date" name="startDate" type="date" required defaultValue={todayDateInput()} />
+              </FormField>
             <FormField label="Last payment date" htmlFor="new-student-last-paid" hint="Optional. You can update this date later.">
               <input id="new-student-last-paid" name="lastPaidAt" type="date" />
             </FormField>
           </>}
-          <div className="modal-actions"><button type="button" className="secondary" onClick={() => setModalOpen(false)}>Cancel</button><button className="primary" type="submit">Save record</button></div>
+          <div className="modal-actions"><button type="button" className="secondary" onClick={() => setModalOpen(false)}>Cancel</button><button className="primary" type="submit" disabled={section !== "Future leads" && packages.every((pkg)=>pkg.archived)}>Save record</button></div>
         </form>
       </Modal>
     </main>
@@ -298,8 +368,15 @@ function ClearFiltersButton({ onClick, disabled }: { onClick: () => void; disabl
 function StudentTable({ students }: { students: any[] }) {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [editing, setEditing] = useState<any>(null);
+  const [editPackageId, setEditPackageId] = useState("");
+  const [editStartDate, setEditStartDate] = useState("");
   const [packages, setPackages] = useState<any[]>([]);
   useEffect(() => { api<any[]>("/packages").then(setPackages).catch(() => undefined); }, []);
+  function openEdit(student: any) {
+    setEditing(student);
+    setEditPackageId(student.enrollments?.[0]?.packageId ?? "");
+    setEditStartDate(dateInputValue(student.enrollments?.[0]?.startDate));
+  }
   async function removeStudent(id: string) {
     await api(`/students/${id}`, { method: "DELETE" });
     setDeleteId(null);
@@ -313,20 +390,22 @@ function StudentTable({ students }: { students: any[] }) {
       phone: String(form.get("phone")),
       gender: form.get("gender") || null,
       age: form.get("age") ? Number(form.get("age")) : null,
+      startDate: String(form.get("startDate")),
       lastPaidAt: form.get("lastPaidAt") ? String(form.get("lastPaidAt")) : null,
       packageId: form.get("packageId") || undefined,
     }) });
     setEditing(null);
     window.location.reload();
   }
-  return <><div className="table-wrap"><table><thead><tr><th>Student</th><th>Mobile</th><th>Gender</th><th>Age</th><th>Package</th><th>Status</th><th>Last paid</th><th>Joined</th><th>Actions</th></tr></thead><tbody>{students.map((student) => <tr key={student.id}><td><div className="student"><div className="student-avatar">{student.name.split(" ").map((n:string) => n[0]).join("")}</div><div><strong>{student.name}</strong></div></div></td><td><a className="phone-link" href={`tel:${student.phone}`}>{student.phone}</a></td><td>{student.gender ?? "—"}</td><td>{student.age ?? "—"}</td><td>{student.enrollments?.[0]?.package?.name ?? "—"}</td><td><span className={`badge ${student.status.toLowerCase()}`}>{student.status}</span></td><td>{student.lastPaidAt ? new Date(student.lastPaidAt).toLocaleDateString("en-IN") : "—"}</td><td>{student.joinedOn ? new Date(student.joinedOn).toLocaleDateString("en-IN") : "—"}</td><td><div className="table-actions"><button type="button" className="secondary table-action" onClick={()=>setEditing(student)}>Edit</button><button type="button" className="danger table-action" aria-label={`Delete ${student.name}`} onClick={() => setDeleteId(student.id)}>Delete</button></div></td></tr>)}</tbody></table></div>
+  return <><div className="table-wrap"><table><thead><tr><th>Student</th><th>Mobile</th><th>Gender</th><th>Age</th><th>Package</th><th>Status</th><th>Last paid</th><th>Profile created</th><th>Actions</th></tr></thead><tbody>{students.map((student) => <tr key={student.id}><td><div className="student"><div className="student-avatar">{student.name.split(" ").map((n:string) => n[0]).join("")}</div><div><strong>{student.name}</strong></div></div></td><td><a className="phone-link" href={`tel:${student.phone}`}>{student.phone}</a></td><td>{student.gender ?? "—"}</td><td>{student.age ?? "—"}</td><td>{student.enrollments?.[0]?.package?.name ?? "—"}</td><td><span className={`badge ${student.status.toLowerCase()}`}>{student.status}</span></td><td>{student.lastPaidAt ? new Date(student.lastPaidAt).toLocaleDateString("en-IN") : "—"}</td><td>{student.createdAt ? new Date(student.createdAt).toLocaleDateString("en-IN") : "—"}</td><td><div className="table-actions"><button type="button" className="secondary table-action" aria-label={`Edit ${student.name}`} title="Edit student" onClick={()=>openEdit(student)}><Pencil size={14}/></button><button type="button" className="danger table-action" aria-label={`Delete ${student.name}`} title="Delete student" onClick={() => setDeleteId(student.id)}><Trash2 size={14}/></button></div></td></tr>)}</tbody></table></div>
     <Modal open={Boolean(editing)} title="Update student details" description={editing?.name} onClose={()=>setEditing(null)}>
       {editing&&<form onSubmit={saveStudent}>
         <FormField label="Full name" htmlFor="edit-student-name"><input id="edit-student-name" name="name" required defaultValue={editing.name}/></FormField>
         <FormField label="Mobile number" htmlFor="edit-student-phone"><input id="edit-student-phone" name="phone" type="tel" inputMode="tel" required defaultValue={editing.phone}/></FormField>
         <FormField label="Gender" htmlFor="edit-student-gender"><select id="edit-student-gender" name="gender" defaultValue={editing.gender??""}><option value="">Prefer not to say</option><option>Female</option><option>Male</option><option>Other</option></select></FormField>
         <FormField label="Age" htmlFor="edit-student-age"><input id="edit-student-age" name="age" type="number" min="1" max="120" step="1" defaultValue={editing.age??""}/></FormField>
-        <FormField label="Package" htmlFor="edit-student-package" hint="Changing the package creates a new enrollment and invoice."><select id="edit-student-package" name="packageId" defaultValue={editing.enrollments?.[0]?.packageId??""}><option value="" disabled={!editing.enrollments?.[0]?.packageId}>{editing.enrollments?.[0]?.packageId?"Select package":"No package assigned"}</option>{packages.filter((pkg)=>!pkg.archived||pkg.id===editing.enrollments?.[0]?.packageId).map((pkg)=><option key={pkg.id} value={pkg.id}>{pkg.name}{pkg.archived?" (archived)":""} · {formatINR(Number(pkg.price)-Number(pkg.discount))}</option>)}</select></FormField>
+        <FormField label="Package" htmlFor="edit-student-package" hint="Changing the package creates a new enrollment and invoice."><select id="edit-student-package" name="packageId" value={editPackageId} onChange={(event)=>{setEditPackageId(event.target.value);setEditStartDate(event.target.value === (editing.enrollments?.[0]?.packageId ?? "") ? dateInputValue(editing.enrollments?.[0]?.startDate) : todayDateInput());}}><option value="" disabled={!editing.enrollments?.[0]?.packageId}>{editing.enrollments?.[0]?.packageId?"Select package":"No package assigned"}</option>{packages.filter((pkg)=>!pkg.archived||pkg.id===editing.enrollments?.[0]?.packageId).map((pkg)=><option key={pkg.id} value={pkg.id}>{pkg.name}{pkg.archived?" (archived)":""} · {formatINR(Number(pkg.price)-Number(pkg.discount))}</option>)}</select></FormField>
+        <FormField label="Plan start date" htmlFor="edit-student-start-date" hint="Used when assigning a different package."><input id="edit-student-start-date" name="startDate" type="date" required value={editStartDate} onChange={(event)=>setEditStartDate(event.target.value)}/></FormField>
         <FormField label="Last paid date" htmlFor="edit-student-paid-date" hint="Manually update when the member last paid."><input id="edit-student-paid-date" name="lastPaidAt" type="date" defaultValue={editing.lastPaidAt?new Date(editing.lastPaidAt).toISOString().slice(0,10):""}/></FormField>
         <div className="modal-actions"><button type="button" className="secondary" onClick={()=>setEditing(null)}>Cancel</button><button type="submit" className="primary">Save changes</button></div>
       </form>}
@@ -335,10 +414,12 @@ function StudentTable({ students }: { students: any[] }) {
 }
 
 function Leads({ students }: { students: any[] }) {
+  const router = useRouter();
   const [selected, setSelected] = useState<any>(null);
   const [packages, setPackages] = useState<any[]>([]);
   const [query, setQuery] = useState("");
   const debouncedQuery = useDebouncedValue(query);
+  const activePackages = packages.filter((pkg) => !pkg.archived);
   useEffect(() => { api<any[]>("/packages").then(setPackages).catch(() => undefined); }, []);
   const visible = students.filter((student) => student.name.toLowerCase().includes(debouncedQuery.toLowerCase()) || student.phone.includes(debouncedQuery));
   async function convert(event: React.FormEvent<HTMLFormElement>) {
@@ -346,6 +427,7 @@ function Leads({ students }: { students: any[] }) {
     const form = new FormData(event.currentTarget);
     await api(`/students/${selected.id}/convert`, { method: "POST", body: JSON.stringify({
       packageId: String(form.get("packageId")),
+      startDate: String(form.get("startDate")),
       amountPaid: Number(form.get("amountPaid") ?? 0),
       lastPaidAt: form.get("lastPaidAt") ? String(form.get("lastPaidAt")) : null,
       method: String(form.get("method")),
@@ -357,11 +439,138 @@ function Leads({ students }: { students: any[] }) {
     <div className="card table-card"><div className="card-head"><div><h3>Future leads</h3><p>Potential students</p></div><div className="table-filter-actions"><div className="table-search"><Search size={16}/><input aria-label="Search leads" value={query} onChange={(event)=>setQuery(event.target.value)} placeholder="Search name or phone"/></div><ClearFiltersButton onClick={()=>setQuery("")} disabled={!query}/></div></div><div className="table-wrap"><table><thead><tr><th>Lead</th><th>Phone</th><th>Gender</th><th>Status</th><th/></tr></thead><tbody>{visible.map((student:any) => <tr key={student.id}><td><strong>{student.name}</strong></td><td><a className="phone-link" href={`tel:${student.phone}`}>{student.phone}</a></td><td>{student.gender ?? "—"}</td><td><span className="badge lead">Lead</span></td><td><button className="secondary" onClick={() => setSelected(student)}>Convert to student</button></td></tr>)}</tbody></table></div></div>
     <Modal open={Boolean(selected)} title="Convert lead to student" description={selected ? `Set the initial package and payment for ${selected.name}.` : undefined} onClose={()=>setSelected(null)}>
       {selected && <form onSubmit={convert}>
-        <FormField label="Package" htmlFor="conversion-package"><select name="packageId" id="conversion-package" required defaultValue=""><option value="" disabled>Select package</option>{packages.filter((pkg)=>!pkg.archived).map((pkg)=><option key={pkg.id} value={pkg.id}>{pkg.name} · {formatINR(Number(pkg.price)-Number(pkg.discount))}</option>)}</select></FormField>
+        {activePackages.length === 0 && <div className="package-required" role="note"><strong>Create a package before converting this lead.</strong><span>Students need an active package and enrollment.</span><button type="button" className="secondary" onClick={()=>{setSelected(null);router.push("/packages");}}>Create a package</button></div>}
+        <FormField label="Package" htmlFor="conversion-package" hint={activePackages.length === 1 ? "Your only active package is selected automatically." : undefined}><select name="packageId" id="conversion-package" required defaultValue={activePackages.length === 1 ? activePackages[0].id : ""}><option value="" disabled>Select package</option>{activePackages.map((pkg)=><option key={pkg.id} value={pkg.id}>{pkg.name} · {formatINR(Number(pkg.price)-Number(pkg.discount))}</option>)}</select></FormField>
+        <FormField label="Plan start date" htmlFor="conversion-start-date" hint="The plan end date is calculated from this date."><input name="startDate" id="conversion-start-date" type="date" required defaultValue={todayDateInput()}/></FormField>
         <FormField label="Amount paid (INR)" htmlFor="conversion-paid" hint="Enter zero if the member has not paid yet."><input name="amountPaid" id="conversion-paid" type="number" min="0" step="0.01" required defaultValue="0"/></FormField>
         <FormField label="Last paid date" htmlFor="conversion-paid-date" hint="Leave empty if no payment has been made."><input name="lastPaidAt" id="conversion-paid-date" type="date"/></FormField>
         <FormField label="Payment method" htmlFor="conversion-method"><select name="method" id="conversion-method"><option value="UPI">UPI</option><option value="CASH">Cash</option></select></FormField>
-        <div className="modal-actions"><button type="button" className="secondary" onClick={()=>setSelected(null)}>Cancel</button><button type="submit" className="primary">Confirm conversion</button></div>
+        <div className="modal-actions"><button type="button" className="secondary" onClick={()=>setSelected(null)}>Cancel</button><button type="submit" className="primary" disabled={activePackages.length === 0}>Confirm conversion</button></div>
+      </form>}
+    </Modal>
+  </>;
+}
+
+function Memberships() {
+  const [memberships, setMemberships] = useState<any[]>([]);
+  const [transitions, setTransitions] = useState<any[]>([]);
+  const [students, setStudents] = useState<any[]>([]);
+  const [packages, setPackages] = useState<any[]>([]);
+  const [tab, setTab] = useState<"memberships" | "transitions">("memberships");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [renewing, setRenewing] = useState<any>(null);
+  const [changing, setChanging] = useState<any>(null);
+
+  const reload = () => Promise.all([
+    api<any[]>("/memberships").then(setMemberships),
+    api<any[]>("/membership-transitions").then(setTransitions),
+  ]).catch(() => undefined);
+
+  useEffect(() => {
+    reload();
+    api<{ items: any[] }>("/students?pageSize=100").then(({ items }) => setStudents(items)).catch(() => undefined);
+    api<any[]>("/packages").then(setPackages).catch(() => undefined);
+  }, []);
+
+  async function createMembership(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    await api("/memberships", {
+      method: "POST",
+      body: JSON.stringify({
+        studentId: String(form.get("studentId")),
+        packageId: String(form.get("packageId")),
+        startDate: String(form.get("startDate")),
+        dueDate: String(form.get("dueDate")),
+        autoRenew: form.get("autoRenew") === "on",
+      }),
+    });
+    setCreateOpen(false);
+    reload();
+  }
+
+  async function renewMembership(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    await api(`/memberships/${renewing.id}/renew`, {
+      method: "POST",
+      body: JSON.stringify({
+        packageId: String(form.get("packageId")),
+        startDate: String(form.get("startDate")),
+        dueDate: String(form.get("dueDate")),
+        autoRenew: form.get("autoRenew") === "on",
+      }),
+    });
+    setRenewing(null);
+    reload();
+  }
+
+  async function changePackage(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    await api(`/memberships/${changing.id}/transitions`, {
+      method: "POST",
+      body: JSON.stringify({
+        newPackageId: String(form.get("packageId")),
+        effectiveDate: String(form.get("effectiveDate")),
+        immediate: form.get("timing") === "immediate",
+      }),
+    });
+    setChanging(null);
+    reload();
+  }
+
+  async function cancelTransition(id: string) {
+    await api(`/membership-transitions/${id}/cancel`, { method: "POST" });
+    reload();
+  }
+
+  const activePackages = packages.filter((pkg) => !pkg.archived && pkg.isActive !== false);
+
+  return <>
+    <div className="card table-card">
+      <div className="card-head">
+        <div><h3>Membership management</h3><p>Periods, renewals, and scheduled package changes</p></div>
+        <div className="table-filter-actions">
+          <div className="billing-tabs">
+            <button type="button" className={tab === "memberships" ? "active" : ""} onClick={() => setTab("memberships")}>Memberships</button>
+            <button type="button" className={tab === "transitions" ? "active" : ""} onClick={() => setTab("transitions")}>Scheduled changes</button>
+          </div>
+          {tab === "memberships" && <button className="primary" onClick={() => setCreateOpen(true)}>Add membership</button>}
+        </div>
+      </div>
+      {tab === "memberships" ? (
+        <div className="table-wrap"><table><thead><tr><th>Student</th><th>Package</th><th>Start</th><th>End</th><th>Status</th><th>Auto renew</th><th/></tr></thead><tbody>{memberships.map((membership) => <tr key={membership.id}><td><strong>{membership.student?.name}</strong></td><td>{membership.package?.name}</td><td>{new Date(membership.startDate).toLocaleDateString("en-IN")}</td><td>{new Date(membership.endDate).toLocaleDateString("en-IN")}</td><td><span className={`badge ${String(membership.status).toLowerCase()}`}>{membership.status}</span></td><td>{membership.autoRenew ? "Yes" : "No"}</td><td><div className="table-actions"><button className="secondary table-action" onClick={() => setRenewing(membership)}><RefreshCw size={14}/> Renew</button><button className="secondary table-action" onClick={() => setChanging(membership)}>Change package</button></div></td></tr>)}</tbody></table></div>
+      ) : (
+        <div className="table-wrap"><table><thead><tr><th>Student</th><th>Change</th><th>New package</th><th>Effective date</th><th>Status</th><th/></tr></thead><tbody>{transitions.map((transition) => <tr key={transition.id}><td><strong>{transition.student?.name}</strong></td><td>{transition.changeType}</td><td>{transition.newPackage?.name}</td><td>{new Date(transition.effectiveDate).toLocaleDateString("en-IN")}</td><td><span className={`badge ${String(transition.status).toLowerCase()}`}>{transition.status}</span></td><td>{transition.status === "SCHEDULED" && <button className="secondary table-action" onClick={() => cancelTransition(transition.id)}>Cancel</button>}</td></tr>)}</tbody></table></div>
+      )}
+    </div>
+
+    <Modal open={createOpen} title="Create membership" description="Create a membership period and its initial invoice." onClose={() => setCreateOpen(false)}>
+      <form onSubmit={createMembership}>
+        <FormField label="Student" htmlFor="membership-student"><select id="membership-student" name="studentId" required defaultValue=""><option value="" disabled>Select student</option>{students.map((student) => <option key={student.id} value={student.id}>{student.name} · {student.phone}</option>)}</select></FormField>
+        <FormField label="Package" htmlFor="membership-package"><select id="membership-package" name="packageId" required defaultValue=""><option value="" disabled>Select package</option>{activePackages.map((pkg) => <option key={pkg.id} value={pkg.id}>{pkg.name} · {formatINR(Number(pkg.price) - Number(pkg.discount))}</option>)}</select></FormField>
+        <div className="form-grid"><FormField label="Start date" htmlFor="membership-start"><input id="membership-start" name="startDate" type="date" required defaultValue={todayDateInput()} /></FormField><FormField label="Invoice due date" htmlFor="membership-due"><input id="membership-due" name="dueDate" type="date" required defaultValue={todayDateInput()} /></FormField></div>
+        <label className="checkbox-field"><input name="autoRenew" type="checkbox"/> Enable automatic renewal</label>
+        <div className="modal-actions"><button type="button" className="secondary" onClick={() => setCreateOpen(false)}>Cancel</button><button type="submit" className="primary" disabled={activePackages.length === 0}>Create membership</button></div>
+      </form>
+    </Modal>
+
+    <Modal open={Boolean(renewing)} title="Renew membership" description={renewing ? `${renewing.student?.name} · current period ends ${new Date(renewing.endDate).toLocaleDateString("en-IN")}` : undefined} onClose={() => setRenewing(null)}>
+      {renewing && <form onSubmit={renewMembership}>
+        <FormField label="Next package" htmlFor="renew-package"><select id="renew-package" name="packageId" required defaultValue={renewing.packageId}><option value="" disabled>Select package</option>{activePackages.map((pkg) => <option key={pkg.id} value={pkg.id}>{pkg.name} · {formatINR(Number(pkg.price) - Number(pkg.discount))}</option>)}</select></FormField>
+        <div className="form-grid"><FormField label="New start date" htmlFor="renew-start"><input id="renew-start" name="startDate" type="date" required defaultValue={dateInputValue(new Date(new Date(renewing.endDate).getTime() + 86400000))}/></FormField><FormField label="Invoice due date" htmlFor="renew-due"><input id="renew-due" name="dueDate" type="date" required defaultValue={dateInputValue(new Date(new Date(renewing.endDate).getTime() + 86400000))}/></FormField></div>
+        <label className="checkbox-field"><input name="autoRenew" type="checkbox" defaultChecked={renewing.autoRenew}/> Enable automatic renewal</label>
+        <div className="modal-actions"><button type="button" className="secondary" onClick={() => setRenewing(null)}>Cancel</button><button type="submit" className="primary">Create renewal</button></div>
+      </form>}
+    </Modal>
+
+    <Modal open={Boolean(changing)} title="Schedule package change" description={changing ? `${changing.student?.name} · existing membership remains unchanged until the change is applied` : undefined} onClose={() => setChanging(null)}>
+      {changing && <form onSubmit={changePackage}>
+        <FormField label="New package" htmlFor="change-package"><select id="change-package" name="packageId" required defaultValue=""><option value="" disabled>Select package</option>{activePackages.map((pkg) => <option key={pkg.id} value={pkg.id}>{pkg.name} · {formatINR(Number(pkg.price) - Number(pkg.discount))}</option>)}</select></FormField>
+        <FormField label="When" htmlFor="change-timing"><select id="change-timing" name="timing" defaultValue="afterExpiry"><option value="afterExpiry">After current membership expires</option><option value="immediate">Immediate</option></select></FormField>
+        <FormField label="Effective date" htmlFor="change-effective"><input id="change-effective" name="effectiveDate" type="date" required defaultValue={dateInputValue(new Date(new Date(changing.endDate).getTime() + 86400000))}/></FormField>
+        <div className="modal-actions"><button type="button" className="secondary" onClick={() => setChanging(null)}>Cancel</button><button type="submit" className="primary">Schedule change</button></div>
       </form>}
     </Modal>
   </>;
@@ -371,19 +580,33 @@ function Packages() {
   const [packages, setPackages] = useState<any[]>([]);
   const [query, setQuery] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [editing, setEditing] = useState<any>(null);
   const [archiveId, setArchiveId] = useState<string | null>(null);
   const debouncedQuery = useDebouncedValue(query);
   const reload = () => api<any[]>("/packages").then(setPackages).catch(() => undefined);
   useEffect(() => { reload(); }, []);
-  async function createPackage(event: React.FormEvent<HTMLFormElement>) {
+  async function savePackage(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const name = String(form.get("name"));
     const durationDays = Number(form.get("durationDays"));
     const price = Number(form.get("price"));
     const discount = Number(form.get("discount") ?? 0);
-    await api("/packages", { method: "POST", body: JSON.stringify({ name, durationDays, price, discount }) });
+    const body = {
+      name,
+      description: String(form.get("description") ?? ""),
+      durationDays,
+      price,
+      discount,
+      billingCycle: String(form.get("billingCycle")),
+      isActive: form.get("isActive") === "on",
+    };
+    await api(editing ? `/packages/${editing.id}` : "/packages", {
+      method: editing ? "PATCH" : "POST",
+      body: JSON.stringify(body),
+    });
     setCreateOpen(false);
+    setEditing(null);
     reload();
   }
   async function archive(id: string) {
@@ -392,16 +615,21 @@ function Packages() {
     reload();
   }
   const visible = packages.filter((p) => `${p.name}`.toLowerCase().includes(debouncedQuery.toLowerCase()) && !p.archived);
-  return <><div className="table-toolbar"><div className="table-filter-actions"><div className="table-search"><Search size={16}/><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search packages"/></div><ClearFiltersButton onClick={()=>setQuery("")} disabled={!query}/></div><button className="primary" onClick={() => setCreateOpen(true)}>Add package</button></div><div className="package-grid">{visible.map((p) => <div className="card package-card" key={p.id}><div className="package-icon"><Package size={20}/></div><h3>{p.name}</h3><p>{p.durationDays} days</p><strong>{formatINR(Number(p.price))}</strong><span>Discount {formatINR(Number(p.discount))}</span><button className="secondary" onClick={() => setArchiveId(p.id)}>Archive</button></div>)}</div>
-    <Modal open={createOpen} title="Add package" description="Set the duration and price used for billing." onClose={() => setCreateOpen(false)}>
-      <form onSubmit={createPackage}>
-        <FormField label="Package name" htmlFor="package-name" hint="Example: Premium 12M"><input id="package-name" name="name" required placeholder="Premium 12M" /></FormField>
-        <FormField label="Duration (days)" htmlFor="package-duration" hint="The package end date is calculated from this value."><input id="package-duration" name="durationDays" type="number" min="1" required defaultValue="30" /></FormField>
+  return <><div className="table-toolbar"><div className="table-filter-actions"><div className="table-search"><Search size={16}/><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search packages"/></div><ClearFiltersButton onClick={()=>setQuery("")} disabled={!query}/></div><button className="primary" onClick={() => { setEditing(null); setCreateOpen(true); }}>Add package</button></div><div className="package-grid">{visible.map((p) => <div className="card package-card" key={p.id}><div className="package-icon"><Package size={20}/></div><h3>{p.name}</h3><p>{p.durationDays} days · {String(p.billingCycle ?? "CUSTOM").toLowerCase()}</p><strong>{formatINR(Number(p.price))}</strong><span>Discount {formatINR(Number(p.discount))}</span>{p.description && <p>{p.description}</p>}<div className="package-card-actions"><button className="secondary" onClick={() => { setEditing(p); setCreateOpen(true); }}><Pencil size={14}/> Edit</button><button className="secondary" onClick={() => setArchiveId(p.id)}>Archive</button></div></div>)}</div>
+    <Modal open={createOpen} title={editing ? "Edit package" : "Add package"} description="Set the duration, cycle, and price used for billing." onClose={() => { setCreateOpen(false); setEditing(null); }}>
+      <form key={editing?.id ?? "new-package"} onSubmit={savePackage}>
+        <FormField label="Package name" htmlFor="package-name" hint="Example: Premium 12M"><input id="package-name" name="name" required placeholder="Premium 12M" defaultValue={editing?.name ?? ""} /></FormField>
+        <FormField label="Description" htmlFor="package-description"><input id="package-description" name="description" placeholder="Optional package details" defaultValue={editing?.description ?? ""} /></FormField>
         <div className="form-grid">
-          <FormField label="Price (INR)" htmlFor="package-price"><input id="package-price" name="price" type="number" min="0" step="0.01" required defaultValue="3000" /></FormField>
-          <FormField label="Discount (INR)" htmlFor="package-discount" hint="Optional."><input id="package-discount" name="discount" type="number" min="0" step="0.01" defaultValue="0" /></FormField>
+          <FormField label="Duration (days)" htmlFor="package-duration" hint="Used to calculate the end date."><input id="package-duration" name="durationDays" type="number" min="1" required defaultValue={editing?.durationDays ?? 30} /></FormField>
+          <FormField label="Billing cycle" htmlFor="package-cycle"><select id="package-cycle" name="billingCycle" defaultValue={editing?.billingCycle ?? "MONTHLY"}><option value="MONTHLY">Monthly</option><option value="QUARTERLY">Quarterly</option><option value="YEARLY">Yearly</option><option value="CUSTOM">Custom</option></select></FormField>
         </div>
-        <div className="modal-actions"><button type="button" className="secondary" onClick={() => setCreateOpen(false)}>Cancel</button><button className="primary" type="submit">Create package</button></div>
+        <div className="form-grid">
+          <FormField label="Price (INR)" htmlFor="package-price"><input id="package-price" name="price" type="number" min="0" step="0.01" required defaultValue={editing?.price ?? 3000} /></FormField>
+          <FormField label="Discount (INR)" htmlFor="package-discount" hint="Optional."><input id="package-discount" name="discount" type="number" min="0" step="0.01" defaultValue={editing?.discount ?? 0} /></FormField>
+        </div>
+        <label className="checkbox-field"><input name="isActive" type="checkbox" defaultChecked={editing ? editing.isActive !== false && !editing.archived : true}/> Active and available for assignments</label>
+        <div className="modal-actions"><button type="button" className="secondary" onClick={() => { setCreateOpen(false); setEditing(null); }}>Cancel</button><button className="primary" type="submit">{editing ? "Save changes" : "Create package"}</button></div>
       </form>
     </Modal>
     <ConfirmDialog open={Boolean(archiveId)} title="Archive package" description="This package will no longer appear as available." confirmLabel="Archive package" onCancel={() => setArchiveId(null)} onConfirm={() => archiveId && archive(archiveId)} />
@@ -410,24 +638,45 @@ function Packages() {
 
 function Billing() {
   const [data, setData] = useState<any>({ invoices: [] });
+  const [tab, setTab] = useState<"all" | "upcoming" | "overdue">("all");
+  const [upcoming, setUpcoming] = useState<any[]>([]);
+  const [overdue, setOverdue] = useState<any[]>([]);
   const [query, setQuery] = useState("");
   const [paymentInvoice, setPaymentInvoice] = useState<any>(null);
   const debouncedQuery = useDebouncedValue(query);
-  const reload = () => api<any>("/billing").then(setData).catch(() => undefined);
+  const reload = () => Promise.all([
+    api<any>("/billing").then(setData),
+    api<any[]>("/billing/upcoming").then(setUpcoming),
+    api<any[]>("/billing/overdue").then(setOverdue),
+  ]).catch(() => undefined);
   useEffect(() => { reload(); }, []);
   async function recordPayment(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
-    await api("/payments", { method: "POST", body: JSON.stringify({ invoiceId: paymentInvoice.id, amount: Number(form.get("amount")), method: form.get("method") }) });
+    await api("/payments", {
+      method: "POST",
+      body: JSON.stringify({
+        invoiceId: paymentInvoice.id,
+        amount: Number(form.get("amount")),
+        method: form.get("method"),
+        paidOn: form.get("paidOn") ? String(form.get("paidOn")) : undefined,
+        transactionReference: String(form.get("transactionReference") ?? "").trim() || undefined,
+      }),
+    });
     setPaymentInvoice(null);
     reload();
   }
-  const visible = data.invoices.filter((invoice: any) => `${invoice.student?.name} ${invoice.status}`.toLowerCase().includes(debouncedQuery.toLowerCase()));
-  return <><div className="card table-card"><div className="card-head"><div><h3>Invoices</h3><p>Payment status and balances</p></div><div className="table-filter-actions"><div className="table-search"><Search size={16}/><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search student or status"/></div><ClearFiltersButton onClick={()=>setQuery("")} disabled={!query}/></div></div><div className="table-wrap"><table><thead><tr><th>Student</th><th>Amount</th><th>Paid</th><th>Balance</th><th>Due date</th><th>Status</th><th/></tr></thead><tbody>{visible.map((invoice: any) => { const paid = invoice.payments.reduce((sum: number, p: any) => sum + Number(p.amount), 0); const balance = Math.max(0, Number(invoice.amount) - paid); return <tr key={invoice.id}><td><strong>{invoice.student.name}</strong></td><td>{formatINR(Number(invoice.amount))}</td><td>{formatINR(paid)}</td><td><strong className="due">{formatINR(balance)}</strong></td><td>{new Date(invoice.dueDate).toLocaleDateString("en-IN")}</td><td><span className={`badge ${invoice.status.toLowerCase()}`}>{invoice.status}</span></td><td>{balance > 0 && <button className="secondary" onClick={() => setPaymentInvoice({ ...invoice, balance })}>Pay</button>}</td></tr>; })}</tbody></table></div></div>
+  const source = tab === "upcoming" ? upcoming : tab === "overdue" ? overdue : data.invoices;
+  const visible = source.filter((invoice: any) => `${invoice.student?.name} ${invoice.status ?? ""} ${invoice.invoiceNumber ?? ""}`.toLowerCase().includes(debouncedQuery.toLowerCase()));
+  return <><div className="card table-card"><div className="card-head"><div><h3>Invoices</h3><p>Payment status and balances</p></div><div className="table-filter-actions"><div className="billing-tabs"><button type="button" className={tab === "all" ? "active" : ""} onClick={() => setTab("all")}>All</button><button type="button" className={tab === "upcoming" ? "active" : ""} onClick={() => setTab("upcoming")}>Upcoming</button><button type="button" className={tab === "overdue" ? "active" : ""} onClick={() => setTab("overdue")}>Overdue</button></div><div className="table-search"><Search size={16}/><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search student or invoice"/></div><ClearFiltersButton onClick={()=>setQuery("")} disabled={!query}/></div></div><div className="table-wrap"><table><thead><tr><th>Invoice</th><th>Student</th><th>Amount</th><th>Paid</th><th>Balance</th><th>Due date</th><th>Status</th><th/></tr></thead><tbody>{visible.map((invoice: any) => { const paid = invoice.paidAmount !== undefined ? Number(invoice.paidAmount) : invoice.payments.reduce((sum: number, p: any) => sum + Number(p.amount), 0); const balance = invoice.outstandingAmount !== undefined ? Number(invoice.outstandingAmount) : Math.max(0, Number(invoice.amount) - paid); return <tr key={invoice.id}><td><strong>{invoice.invoiceNumber ?? invoice.id.slice(0, 8)}</strong></td><td><strong>{invoice.student?.name}</strong></td><td>{formatINR(Number(invoice.amount))}</td><td>{formatINR(paid)}</td><td><strong className="due">{formatINR(balance)}</strong></td><td>{new Date(invoice.dueDate).toLocaleDateString("en-IN")}</td><td><span className={`badge ${String(invoice.status ?? "OPEN").toLowerCase()}`}>{invoice.status ?? "OPEN"}</span></td><td>{balance > 0 && <button className="secondary" onClick={() => setPaymentInvoice({ ...invoice, balance })}>Record payment</button>}</td></tr>; })}</tbody></table></div></div>
     <Modal open={Boolean(paymentInvoice)} title="Record payment" description={paymentInvoice ? `Student: ${paymentInvoice.student.name}` : undefined} onClose={() => setPaymentInvoice(null)}>
       {paymentInvoice && <form onSubmit={recordPayment}>
         <FormField label="Payment amount (INR)" htmlFor="payment-amount" hint={`Outstanding balance: ${formatINR(paymentInvoice.balance)}`}><input id="payment-amount" name="amount" type="number" min="1" max={paymentInvoice.balance} step="0.01" required defaultValue={paymentInvoice.balance} /></FormField>
-        <FormField label="Payment method" htmlFor="payment-method"><select id="payment-method" name="method" required><option value="UPI">UPI</option><option value="CASH">Cash</option></select></FormField>
+        <div className="form-grid">
+          <FormField label="Payment method" htmlFor="payment-method"><select id="payment-method" name="method" required defaultValue="CASH"><option value="CASH">Cash</option><option value="UPI">UPI</option><option value="CARD">Card</option><option value="BANK_TRANSFER">Bank transfer</option><option value="ONLINE">Online</option></select></FormField>
+          <FormField label="Payment date" htmlFor="payment-date"><input id="payment-date" name="paidOn" type="date" required defaultValue={todayDateInput()} /></FormField>
+        </div>
+        <FormField label="Transaction reference" htmlFor="payment-reference" hint="Optional, but required for online-payment reconciliation."><input id="payment-reference" name="transactionReference" placeholder="Gateway or bank reference" /></FormField>
         <div className="modal-actions"><button type="button" className="secondary" onClick={() => setPaymentInvoice(null)}>Cancel</button><button type="submit" className="primary">Record payment</button></div>
       </form>}
     </Modal>
@@ -443,26 +692,30 @@ function Expenses() {
   const [rows,setRows]=useState<any[]>([]);
   const [query,setQuery]=useState("");
   const [createOpen,setCreateOpen]=useState(false);
+  const [editing,setEditing]=useState<any>(null);
   const [deleteId,setDeleteId]=useState<string|null>(null);
+  const [timeZone,setTimeZone]=useState("Asia/Kolkata");
   const debouncedQuery=useDebouncedValue(query);
   const reload=()=>api<any[]>("/expenses").then(setRows).catch(()=>undefined);
-  useEffect(()=>{reload()},[]);
-  async function createExpense(event:React.FormEvent<HTMLFormElement>){
+  useEffect(()=>{reload();api<any>("/tenants/current").then(tenant=>setTimeZone(tenant.timezone??"Asia/Kolkata")).catch(()=>undefined)},[]);
+  async function saveExpense(event:React.FormEvent<HTMLFormElement>){
     event.preventDefault();
     const form=new FormData(event.currentTarget);
-    await api("/expenses",{method:"POST",body:JSON.stringify({category:String(form.get("category")),amount:Number(form.get("amount")),spentOn:String(form.get("spentOn")),recurring:form.get("recurring")==="on"})});
+    const body=JSON.stringify({category:String(form.get("category")),amount:Number(form.get("amount")),spentOn:String(form.get("spentOn")),recurring:form.get("recurring")==="on"});
+    await api(editing?`/expenses/${editing.id}`:"/expenses",{method:editing?"PATCH":"POST",body});
     setCreateOpen(false);
+    setEditing(null);
     reload();
   }
   async function remove(id:string){await api(`/expenses/${id}`,{method:"DELETE"});setDeleteId(null);reload();}
   const visible=rows.filter(row=>`${row.category}`.toLowerCase().includes(debouncedQuery.toLowerCase()));
-  return <><div className="card table-card"><div className="card-head"><div><h3>Expenses</h3><p>Monthly operating costs</p></div><div><div className="table-search"><Search size={16}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search category"/></div><ClearFiltersButton onClick={()=>setQuery("")} disabled={!query}/><button className="primary" onClick={()=>setCreateOpen(true)}>Add expense</button></div></div><div className="table-wrap"><table><thead><tr><th>Category</th><th>Amount</th><th>Date</th><th>Recurring</th><th/></tr></thead><tbody>{visible.map(row=><tr key={row.id}><td><strong>{row.category}</strong></td><td>{formatINR(Number(row.amount))}</td><td>{new Date(row.spentOn).toLocaleDateString("en-IN")}</td><td>{row.recurring?"Yes":"No"}</td><td><button type="button" className="danger table-action" onClick={()=>setDeleteId(row.id)}>Delete</button></td></tr>)}</tbody></table></div></div>
-    <Modal open={createOpen} title="Add expense" description="Record an operating cost for this gym." onClose={()=>setCreateOpen(false)}>
-      <form onSubmit={createExpense}>
-        <FormField label="Category" htmlFor="expense-category"><select id="expense-category" name="category" required><option value="">Select category</option><option>Rent</option><option>Salaries</option><option>Electricity</option><option>Maintenance</option><option>Other</option></select></FormField>
-        <div className="form-grid"><FormField label="Amount (INR)" htmlFor="expense-amount"><input id="expense-amount" name="amount" type="number" min="1" step="0.01" required /></FormField><FormField label="Expense date" htmlFor="expense-date"><input id="expense-date" name="spentOn" type="date" required defaultValue={new Date().toISOString().slice(0,10)} /></FormField></div>
-        <label className="checkbox-field"><input name="recurring" type="checkbox" /> Mark as recurring</label>
-        <div className="modal-actions"><button type="button" className="secondary" onClick={()=>setCreateOpen(false)}>Cancel</button><button type="submit" className="primary">Save expense</button></div>
+  return <><div className="card table-card"><div className="card-head"><div><h3>Expenses</h3><p>Monthly operating costs</p></div><div><div className="table-search"><Search size={16}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search category"/></div><ClearFiltersButton onClick={()=>setQuery("")} disabled={!query}/><button className="primary" onClick={()=>{setEditing(null);setCreateOpen(true);}}>Add expense</button></div></div><div className="table-wrap"><table><thead><tr><th>Category</th><th>Amount</th><th>Date</th><th>Recurring</th><th/></tr></thead><tbody>{visible.map(row=>{const canEdit=String(row.spentOn).slice(0,7)===currentMonthInTimezone(timeZone);return <tr key={row.id}><td><strong>{row.category}</strong></td><td>{formatINR(Number(row.amount))}</td><td>{new Date(row.spentOn).toLocaleDateString("en-IN")}</td><td>{row.recurring?"Yes":"No"}</td><td><div className="table-actions"><button type="button" className="secondary table-action" aria-label={`Edit ${row.category}`} title={canEdit?"Edit expense":"Past-month expenses cannot be edited"} disabled={!canEdit} onClick={()=>{setEditing(row);setCreateOpen(true);}}><Pencil size={14}/></button><button type="button" className="danger table-action" aria-label={`Delete ${row.category}`} title="Delete expense" onClick={()=>setDeleteId(row.id)}><Trash2 size={14}/></button></div></td></tr>})}</tbody></table></div></div>
+    <Modal open={createOpen} title={editing?"Edit expense":"Add expense"} description={editing?"Update this month's operating cost.":"Record an operating cost for this gym."} onClose={()=>{setCreateOpen(false);setEditing(null);}}>
+      <form key={editing?.id??"new-expense"} onSubmit={saveExpense}>
+        <FormField label="Category" htmlFor="expense-category"><select id="expense-category" name="category" required defaultValue={editing?.category??""}><option value="">Select category</option><option>Rent</option><option>Salaries</option><option>Electricity</option><option>Maintenance</option><option>Other</option></select></FormField>
+        <div className="form-grid"><FormField label="Amount (INR)" htmlFor="expense-amount"><input id="expense-amount" name="amount" type="number" min="1" step="0.01" required defaultValue={editing?.amount??""}/></FormField><FormField label="Expense date" htmlFor="expense-date"><input id="expense-date" name="spentOn" type="date" required defaultValue={dateInputValue(editing?.spentOn)}/></FormField></div>
+        <label className="checkbox-field"><input name="recurring" type="checkbox" defaultChecked={Boolean(editing?.recurring)}/> Mark as recurring</label>
+        <div className="modal-actions"><button type="button" className="secondary" onClick={()=>{setCreateOpen(false);setEditing(null);}}>Cancel</button><button type="submit" className="primary">{editing?"Save changes":"Save expense"}</button></div>
       </form>
     </Modal>
     <ConfirmDialog open={Boolean(deleteId)} title="Delete expense" description="This expense entry will be permanently removed." confirmLabel="Delete expense" onCancel={()=>setDeleteId(null)} onConfirm={()=>deleteId&&remove(deleteId)} />
@@ -474,27 +727,30 @@ function Equipment() {
   const [rows,setRows]=useState<any[]>([]);
   const [query,setQuery]=useState("");
   const [createOpen,setCreateOpen]=useState(false);
+  const [editing,setEditing]=useState<any>(null);
   const [deleteId,setDeleteId]=useState<string|null>(null);
   const debouncedQuery=useDebouncedValue(query);
   const reload=()=>api<any[]>("/equipment").then(setRows).catch(()=>undefined);
   useEffect(()=>{reload()},[]);
-  async function add(event:React.FormEvent<HTMLFormElement>){
+  async function saveEquipment(event:React.FormEvent<HTMLFormElement>){
     event.preventDefault();
     const form=new FormData(event.currentTarget);
-    await api("/equipment",{method:"POST",body:JSON.stringify({name:String(form.get("name")),category:String(form.get("category")),quantity:Number(form.get("quantity")),cost:Number(form.get("cost")),purchasedOn:String(form.get("purchasedOn")),condition:String(form.get("condition"))})});
+    const body=JSON.stringify({name:String(form.get("name")),category:String(form.get("category")),quantity:Number(form.get("quantity")),cost:Number(form.get("cost")),purchasedOn:String(form.get("purchasedOn")),condition:String(form.get("condition"))});
+    await api(editing?`/equipment/${editing.id}`:"/equipment",{method:editing?"PATCH":"POST",body});
     setCreateOpen(false);
+    setEditing(null);
     reload();
   }
   async function remove(id:string){await api(`/equipment/${id}`,{method:"DELETE"});setDeleteId(null);reload();}
   const visible=rows.filter(row=>`${row.name} ${row.category} ${row.condition}`.toLowerCase().includes(debouncedQuery.toLowerCase()));
-  return <><div className="card table-card"><div className="card-head"><div><h3>Equipment</h3><p>Inventory and service schedule</p></div><div><div className="table-search"><Search size={16}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search equipment"/></div><ClearFiltersButton onClick={()=>setQuery("")} disabled={!query}/><button className="primary" onClick={()=>setCreateOpen(true)}>Add equipment</button></div></div><div className="table-wrap"><table><thead><tr><th>Name</th><th>Category</th><th>Quantity</th><th>Money spent</th><th>Purchase date</th><th>Condition</th><th/></tr></thead><tbody>{visible.map(row=><tr key={row.id}><td><strong>{row.name}</strong></td><td>{row.category}</td><td>{row.quantity}</td><td>{formatINR(Number(row.cost))}</td><td>{new Date(row.purchasedOn).toLocaleDateString("en-IN")}</td><td>{row.condition}</td><td><button type="button" className="danger table-action" onClick={()=>setDeleteId(row.id)}>Delete</button></td></tr>)}</tbody></table></div></div>
-    <Modal open={createOpen} title="Add equipment" description="Record inventory and purchase details." onClose={()=>setCreateOpen(false)}>
-      <form onSubmit={add}>
-        <FormField label="Equipment name" htmlFor="equipment-name" hint="Use the model or display name."><input id="equipment-name" name="name" required placeholder="Treadmill Pro" /></FormField>
-        <div className="form-grid"><FormField label="Category" htmlFor="equipment-category"><select id="equipment-category" name="category" required><option>Cardio</option><option>Strength</option><option>Accessories</option><option>Other</option></select></FormField><FormField label="Quantity" htmlFor="equipment-quantity"><input id="equipment-quantity" name="quantity" type="number" min="1" required defaultValue="1" /></FormField></div>
-        <div className="form-grid"><FormField label="Purchase cost (INR)" htmlFor="equipment-cost"><input id="equipment-cost" name="cost" type="number" min="0" step="0.01" required /></FormField><FormField label="Purchased on" htmlFor="equipment-purchased"><input id="equipment-purchased" name="purchasedOn" type="date" required defaultValue={new Date().toISOString().slice(0,10)} /></FormField></div>
-        <FormField label="Condition" htmlFor="equipment-condition"><select id="equipment-condition" name="condition" required><option>Good</option><option>Needs service</option><option>Damaged</option></select></FormField>
-        <div className="modal-actions"><button type="button" className="secondary" onClick={()=>setCreateOpen(false)}>Cancel</button><button type="submit" className="primary">Save equipment</button></div>
+  return <><div className="card table-card"><div className="card-head"><div><h3>Equipment</h3><p>Inventory and service schedule</p></div><div><div className="table-search"><Search size={16}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search equipment"/></div><ClearFiltersButton onClick={()=>setQuery("")} disabled={!query}/><button className="primary" onClick={()=>{setEditing(null);setCreateOpen(true);}}>Add equipment</button></div></div><div className="table-wrap"><table><thead><tr><th>Name</th><th>Category</th><th>Quantity</th><th>Money spent</th><th>Purchase date</th><th>Condition</th><th/></tr></thead><tbody>{visible.map(row=><tr key={row.id}><td><strong>{row.name}</strong></td><td>{row.category}</td><td>{row.quantity}</td><td>{formatINR(Number(row.cost))}</td><td>{new Date(row.purchasedOn).toLocaleDateString("en-IN")}</td><td>{row.condition}</td><td><div className="table-actions"><button type="button" className="secondary table-action" aria-label={`Edit ${row.name}`} title="Edit equipment" onClick={()=>{setEditing(row);setCreateOpen(true);}}><Pencil size={14}/></button><button type="button" className="danger table-action" aria-label={`Delete ${row.name}`} title="Delete equipment" onClick={()=>setDeleteId(row.id)}><Trash2 size={14}/></button></div></td></tr>)}</tbody></table></div></div>
+    <Modal open={createOpen} title={editing?"Edit equipment":"Add equipment"} description="Record inventory and purchase details." onClose={()=>{setCreateOpen(false);setEditing(null);}}>
+      <form key={editing?.id??"new-equipment"} onSubmit={saveEquipment}>
+        <FormField label="Equipment name" htmlFor="equipment-name" hint="Use the model or display name."><input id="equipment-name" name="name" required placeholder="Treadmill Pro" defaultValue={editing?.name??""}/></FormField>
+        <div className="form-grid"><FormField label="Category" htmlFor="equipment-category"><select id="equipment-category" name="category" required defaultValue={editing?.category??"Cardio"}><option>Cardio</option><option>Strength</option><option>Accessories</option><option>Other</option></select></FormField><FormField label="Quantity" htmlFor="equipment-quantity"><input id="equipment-quantity" name="quantity" type="number" min="1" required defaultValue={editing?.quantity??1}/></FormField></div>
+        <div className="form-grid"><FormField label="Purchase cost (INR)" htmlFor="equipment-cost"><input id="equipment-cost" name="cost" type="number" min="0" step="0.01" required defaultValue={editing?.cost??""}/></FormField><FormField label="Purchased on" htmlFor="equipment-purchased"><input id="equipment-purchased" name="purchasedOn" type="date" required defaultValue={dateInputValue(editing?.purchasedOn)}/></FormField></div>
+        <FormField label="Condition" htmlFor="equipment-condition"><select id="equipment-condition" name="condition" required defaultValue={editing?.condition??"Good"}><option>Good</option><option>Needs service</option><option>Damaged</option></select></FormField>
+        <div className="modal-actions"><button type="button" className="secondary" onClick={()=>{setCreateOpen(false);setEditing(null);}}>Cancel</button><button type="submit" className="primary">{editing?"Save changes":"Save equipment"}</button></div>
       </form>
     </Modal>
     <ConfirmDialog open={Boolean(deleteId)} title="Delete equipment" description="This equipment record will be permanently removed." confirmLabel="Delete equipment" onCancel={()=>setDeleteId(null)} onConfirm={()=>deleteId&&remove(deleteId)} />
@@ -528,7 +784,7 @@ function Reports() {
       return;
     }
     const params=new URLSearchParams(dateRange);
-    const response=await fetch(`${API_URL}/reports/monthly.xlsx?${params}`,{headers:{"x-tenant-id":TENANT_ID}});
+    const response=await apiFetch(`/reports/monthly.xlsx?${params}`);
     if(!response.ok){setError("The report could not be downloaded.");return;}
     const blob=await response.blob();
     const url=URL.createObjectURL(blob);
@@ -590,18 +846,19 @@ function GymSettings() {
   async function save(event:React.FormEvent<HTMLFormElement>){
     event.preventDefault();
     const form=new FormData(event.currentTarget);
-    const updated=await api<any>("/tenants/current",{method:"PATCH",body:JSON.stringify({name:String(form.get("name")),timezone:String(form.get("timezone"))})});
+    const updated=await api<any>("/tenants/current",{method:"PATCH",body:JSON.stringify({name:String(form.get("name")),phone:String(form.get("phone")),timezone:String(form.get("timezone"))})});
     setTenant(updated);
     window.dispatchEvent(new CustomEvent("tenant-updated",{detail:updated}));
     setEditOpen(false);
   }
-  return <><div className="card settings-card"><h3>Gym settings</h3><div className="settings-row"><div><strong>Gym name</strong><span>{tenant?.name??"Loading..."}</span></div><button className="secondary" onClick={()=>setEditOpen(true)}>Edit</button></div><div className="settings-row"><div><strong>Timezone</strong><span>{tenant?.timezone??"Asia/Kolkata"}</span></div><button className="secondary" onClick={()=>setEditOpen(true)}>Edit</button></div>
+  return <><div className="card settings-card"><h3>Gym settings</h3><div className="settings-row"><div><strong>Gym name</strong><span>{tenant?.name??"Loading..."}</span></div><button type="button" className="secondary table-action" aria-label="Edit gym name" title="Edit gym settings" onClick={()=>setEditOpen(true)}><Pencil size={14}/></button></div><div className="settings-row"><div><strong>Contact phone</strong><span>{tenant?.phone??"Not set"}</span></div><button type="button" className="secondary table-action" aria-label="Edit contact phone" title="Edit gym settings" onClick={()=>setEditOpen(true)}><Pencil size={14}/></button></div><div className="settings-row"><div><strong>Timezone</strong><span>{tenant?.timezone??"Asia/Kolkata"}</span></div><button type="button" className="secondary table-action" aria-label="Edit timezone" title="Edit gym settings" onClick={()=>setEditOpen(true)}><Pencil size={14}/></button></div>
     <div className="settings-row logo-settings"><div><strong>Gym logo</strong><span>PNG, JPG, or JPEG · 2 MB maximum</span></div><div className="logo-controls"><Image src={tenant?.logo??"/gym-placeholder.svg"} alt="Gym logo preview" width={52} height={52} unoptimized/><label className="secondary upload-button">{savingLogo?"Uploading...":"Choose image"}<input type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg" disabled={savingLogo} onChange={(event)=>uploadLogo(event.target.files?.[0])}/></label>{tenant?.logo&&<button className="icon-button" onClick={removeLogo}>Remove</button>}</div></div>
     {logoError&&<p className="field-error" role="alert">{logoError}</p>}
   </div>
     <Modal open={editOpen} title="Edit gym settings" description="These details appear across reports and records." onClose={()=>setEditOpen(false)}>
       <form onSubmit={save}>
         <FormField label="Gym name" htmlFor="gym-name"><input id="gym-name" name="name" required defaultValue={tenant?.name??""} /></FormField>
+        <FormField label="Gym contact phone" htmlFor="gym-phone"><input id="gym-phone" name="phone" type="tel" required defaultValue={tenant?.phone??""} /></FormField>
         <FormField label="Timezone" htmlFor="gym-timezone" hint="Use an IANA timezone identifier."><select id="gym-timezone" name="timezone" defaultValue={tenant?.timezone??"Asia/Kolkata"}><option value="Asia/Kolkata">Asia/Kolkata</option><option value="UTC">UTC</option></select></FormField>
         <div className="modal-actions"><button type="button" className="secondary" onClick={()=>setEditOpen(false)}>Cancel</button><button type="submit" className="primary">Save settings</button></div>
       </form>

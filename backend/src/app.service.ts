@@ -8,6 +8,17 @@ type Body = Record<string, any>;
 export class AppService {
   constructor(private readonly prisma: PrismaService) {}
 
+  private tenantTransaction<T>(
+    tenantId: string,
+    callback: (tx: any) => Promise<T>,
+  ): Promise<T> {
+    const prisma = this.prisma as PrismaService & {
+      withTenant?: (id: string, cb: (tx: any) => Promise<T>) => Promise<T>;
+    };
+    if (prisma.withTenant) return prisma.withTenant(tenantId, callback);
+    return this.prisma.$transaction(callback);
+  }
+
   private async tenant(id: string) {
     const tenantId = id || 'demo-gym';
     await this.prisma.tenant.upsert({
@@ -28,11 +39,15 @@ export class AppService {
       : range === '6months'
         ? new Date(now.getFullYear(), now.getMonth() - 5, 1)
         : new Date(now.getFullYear(), 0, 1);
-    const [payments, expenses, invoices, students] = await Promise.all([
+    const membershipDelegate = (this.prisma as any).membership;
+    const [payments, expenses, invoices, students, memberships] = await Promise.all([
       this.prisma.payment.findMany({ where: { tenantId, paidOn: { gte: monthStart, lte: monthEnd } } }),
       this.prisma.expense.findMany({ where: { tenantId, spentOn: { gte: monthStart, lte: monthEnd } } }),
-      this.prisma.invoice.findMany({ where: { tenantId }, include: { payments: true } }),
+      this.prisma.invoice.findMany({ where: { tenantId }, include: { payments: true, student: true, membership: { include: { package: true } }, enrollment: { include: { package: true } } } }),
       this.prisma.student.findMany({ where: { tenantId } }),
+      membershipDelegate?.findMany
+        ? membershipDelegate.findMany({ where: { tenantId }, include: { package: true } })
+        : Promise.resolve([]),
     ]);
     const sum = (values: Array<{ amount: unknown }>) =>
       values.reduce((total, value) => total + Number(value.amount), 0);
@@ -48,8 +63,7 @@ export class AppService {
       this.prisma.student.findMany({
         where: { tenantId },
         include: {
-          enrollments: { orderBy: { endDate: 'desc' }, take: 1 },
-          invoices: { include: { payments: true, enrollment: true } },
+          enrollments: { orderBy: { createdAt: 'desc' }, take: 1, include: { package: true } },
         },
       }),
     ]);
@@ -72,46 +86,95 @@ export class AppService {
       const point = monthly.get(key);
       if (point) point.expense += Number(expense.amount);
     }
-    const upcomingLimit = new Date(now);
+    const today = new Date(now);
+    today.setHours(0, 0, 0, 0);
+    const upcomingLimit = new Date(today);
     upcomingLimit.setDate(upcomingLimit.getDate() + 30);
-    const upcomingBills = billStudents.flatMap((student) => student.invoices
-      .filter((invoice) => invoice.dueDate >= now && invoice.dueDate <= upcomingLimit)
-      .map((invoice) => ({
-        studentId: student.id,
-        name: student.name,
-        phone: student.phone,
-        dueDate: invoice.dueDate,
-        amount: Number(invoice.amount),
-        balance: Math.max(0, Number(invoice.amount) - sum(invoice.payments)),
-        status: invoice.status,
-      }))
-      .filter((bill) => bill.balance > 0));
-    const overdueLimit = new Date(now);
-    overdueLimit.setDate(overdueLimit.getDate() - 1);
-    const overdue = billStudents.flatMap((student) => {
-      const lastEnrollment = student.enrollments[0];
-      if (!lastEnrollment || lastEnrollment.endDate >= overdueLimit) return [];
-      return student.invoices
-        .filter((invoice) => invoice.enrollmentId === lastEnrollment.id)
-        .map((invoice) => ({
+    upcomingLimit.setHours(23, 59, 59, 999);
+    const upcomingBills = invoices
+      .filter((invoice) => {
+        const paid = sum(invoice.payments ?? []);
+        const balance = Number(invoice.outstandingAmount ?? Math.max(0, Number(invoice.amount) - paid));
+        return balance > 0 && invoice.dueDate >= today && invoice.dueDate <= upcomingLimit;
+      })
+      .map((invoice) => {
+        const paid = sum(invoice.payments ?? []);
+        const balance = Number(invoice.outstandingAmount ?? Math.max(0, Number(invoice.amount) - paid));
+        return {
+          studentId: invoice.studentId,
+          name: invoice.student?.name,
+          phone: invoice.student?.phone,
+          dueDate: invoice.dueDate,
+          amount: Number(invoice.amount),
+          balance,
+          status: 'UPCOMING',
+        };
+      });
+    const overdue = invoices
+      .filter((invoice) => {
+        const paid = sum(invoice.payments ?? []);
+        const balance = Number(invoice.outstandingAmount ?? Math.max(0, Number(invoice.amount) - paid));
+        return balance > 0 && invoice.dueDate < today;
+      })
+      .map((invoice) => {
+        const paid = sum(invoice.payments ?? []);
+        const balance = Number(invoice.outstandingAmount ?? Math.max(0, Number(invoice.amount) - paid));
+        return {
+          studentId: invoice.studentId,
+          name: invoice.student?.name,
+          phone: invoice.student?.phone,
+          dueDate: invoice.dueDate,
+          amount: Number(invoice.amount),
+          balance,
+          daysOverdue: Math.max(0, Math.floor((today.getTime() - invoice.dueDate.getTime()) / 86400000)),
+          status: 'OVERDUE',
+        };
+      });
+    const invoiceStudentIds = new Set(invoices.map((invoice) => invoice.studentId));
+    for (const student of billStudents) {
+      if (invoiceStudentIds.has(student.id)) continue;
+      const enrollment = student.enrollments[0];
+      if (enrollment && enrollment.endDate >= today && enrollment.endDate <= upcomingLimit) {
+        const amount = Number(enrollment.package.price) - Number(enrollment.package.discount);
+        upcomingBills.push({
           studentId: student.id,
           name: student.name,
           phone: student.phone,
-          dueDate: lastEnrollment.endDate,
-          amount: Number(invoice.amount),
-          balance: Math.max(0, Number(invoice.amount) - sum(invoice.payments)),
-          daysOverdue: Math.floor((now.getTime() - lastEnrollment.endDate.getTime()) / 86400000),
-          status: invoice.status,
-        }))
-        .filter((bill) => bill.balance > 0);
-    });
+          dueDate: enrollment.endDate,
+          amount,
+          balance: amount,
+          status: 'UPCOMING',
+        });
+      }
+    }
+    const overdueLimit = new Date(now);
+    overdueLimit.setDate(overdueLimit.getDate() - 1);
+    for (const student of billStudents) {
+      if (invoiceStudentIds.has(student.id)) continue;
+      const enrollment = student.enrollments[0];
+      if (enrollment && enrollment.endDate < overdueLimit) {
+        const amount = Number(enrollment.package.price) - Number(enrollment.package.discount);
+        overdue.push({
+          studentId: student.id,
+          name: student.name,
+          phone: student.phone,
+          dueDate: enrollment.endDate,
+          amount,
+          balance: amount,
+          daysOverdue: Math.floor((now.getTime() - enrollment.endDate.getTime()) / 86400000),
+          status: 'OVERDUE',
+        });
+      }
+    }
     return {
       tenantId,
       monthlyIncome: income,
       monthlyEstimate: income + unpaid,
       profit: income - expenseTotal,
-      newStudents: students.filter((student) => student.joinedOn && student.joinedOn >= monthStart && student.joinedOn <= monthEnd).length,
-      activeStudents: students.filter((student) => student.status === 'ACTIVE').length,
+      newStudents: students.filter((student) => student.createdAt >= monthStart && student.createdAt <= monthEnd).length,
+      activeStudents: memberships.length
+        ? memberships.filter((membership: any) => membership.status === 'ACTIVE').length
+        : students.filter((student) => student.status === 'ACTIVE').length,
       inactiveStudents: students.filter((student) => student.status === 'INACTIVE').length,
       leads: students.filter((student) => student.status === 'LEAD').length,
       upcomingBills,
@@ -125,8 +188,11 @@ export class AppService {
     const page = Math.max(1, Number(filters.page ?? 1));
     const pageSize = Math.min(100, Math.max(1, Number(filters.pageSize ?? 20)));
     const now = new Date();
-    const upcomingLimit = new Date(now);
+    const today = new Date(now);
+    today.setHours(0, 0, 0, 0);
+    const upcomingLimit = new Date(today);
     upcomingLimit.setDate(upcomingLimit.getDate() + 30);
+    upcomingLimit.setHours(23, 59, 59, 999);
     const overdueLimit = new Date(now);
     overdueLimit.setDate(overdueLimit.getDate() - 1);
     const where: any = {
@@ -139,28 +205,46 @@ export class AppService {
       } : {}),
       ...(filters.status && filters.status !== 'all' ? { status: filters.status.toUpperCase() } : {}),
       ...(filters.gender && filters.gender !== 'all' ? { gender: filters.gender } : {}),
-      ...(filters.packageId ? { enrollments: { some: { packageId: filters.packageId } } } : {}),
-      ...(filters.dueFilter === 'upcoming' ? {
-        invoices: { some: { dueDate: { gte: now, lte: upcomingLimit }, status: { in: ['OPEN', 'PARTIAL'] } } },
-      } : {}),
-      ...(filters.dueFilter === 'overdue' ? {
-        AND: [{ enrollments: { some: { endDate: { lt: overdueLimit } } } }],
-        NOT: { enrollments: { some: { endDate: { gte: overdueLimit } } } },
-        invoices: {
-          some: {
-            status: { in: ['OPEN', 'PARTIAL', 'OVERDUE'] },
-            enrollment: { endDate: { lt: overdueLimit } },
-          },
-        },
+      ...((filters.packageId || filters.dueFilter === 'upcoming' || filters.dueFilter === 'overdue') ? {
+        AND: [
+          ...(filters.packageId ? [{ enrollments: { some: { packageId: filters.packageId } } }] : []),
+          ...(filters.dueFilter === 'upcoming' ? [{
+            enrollments: { some: { endDate: { gte: today, lte: upcomingLimit } } },
+          }] : []),
+          ...(filters.dueFilter === 'overdue' ? [
+            { enrollments: { some: { endDate: { lt: overdueLimit } } } },
+            { NOT: { enrollments: { some: { endDate: { gte: overdueLimit } } } } },
+          ] : []),
+        ],
       } : {}),
     };
+    const include = { enrollments: { include: { package: true }, orderBy: { createdAt: 'desc' as const }, take: 1 } };
+    if (filters.dueFilter === 'upcoming') {
+      const candidates = await this.prisma.student.findMany({
+        where,
+        include,
+        orderBy: { name: 'asc' },
+      });
+      const matching = candidates.filter((student) => {
+        const endDate = student.enrollments[0]?.endDate;
+        return endDate && endDate >= today && endDate <= upcomingLimit;
+      });
+      const total = matching.length;
+      return {
+        items: matching.slice((page - 1) * pageSize, page * pageSize),
+        total,
+        page,
+        pageSize,
+        totalPages: Math.ceil(total / pageSize),
+      };
+    }
     const [items, total] = await Promise.all([
       this.prisma.student.findMany({
-      where,
-      include: { enrollments: { include: { package: true }, orderBy: { createdAt: 'desc' }, take: 1 } },
-      orderBy: { name: 'asc' },
-      skip: (page - 1) * pageSize,
-      take: pageSize,
+        where,
+        include,
+        orderBy: { name: 'asc' },
+        skip: (page - 1) * pageSize,
+        take: pageSize,
       }),
       this.prisma.student.count({ where }),
     ]);
@@ -173,14 +257,19 @@ export class AppService {
     if (age !== null && (!Number.isInteger(age) || age < 1 || age > 120)) {
       throw new BadRequestException('Age must be a whole number between 1 and 120');
     }
-    const pkg = body.packageId
-      ? await this.prisma.package.findFirst({ where: { id: body.packageId, tenantId, archived: false } })
+    const packageRequired = body.status !== 'LEAD' && body.status !== 'INACTIVE';
+    const pkg = packageRequired || body.packageId
+      ? await this.studentPackage(tenantId, body.packageId)
       : null;
-    if (body.packageId && !pkg) throw new NotFoundException('Package not found');
     if (body.status === 'ACTIVE' && !pkg) throw new BadRequestException('Select a package for an active student');
     const createdAt = new Date();
-    const joinedOn = body.joinedOn ? new Date(body.joinedOn) : pkg ? createdAt : null;
-    return this.prisma.$transaction(async (tx) => {
+    const enrollmentStart = pkg
+      ? this.parsePlanDate(body.startDate ?? body.joinedOn, createdAt)
+      : null;
+    const joinedOn = body.joinedOn
+      ? this.parsePlanDate(body.joinedOn)
+      : enrollmentStart;
+    return this.tenantTransaction(tenantId, async (tx) => {
       const student = await tx.student.create({
         data: {
           tenantId,
@@ -199,10 +288,9 @@ export class AppService {
         },
       });
       if (!pkg) return student;
-      const endDate = new Date(joinedOn!);
-      endDate.setDate(endDate.getDate() + pkg.durationDays);
+      const endDate = this.planEndDate(enrollmentStart!, pkg.durationDays);
       const enrollment = await tx.enrollment.create({
-        data: { tenantId, studentId: student.id, packageId: pkg.id, startDate: joinedOn!, endDate },
+        data: { tenantId, studentId: student.id, packageId: pkg.id, startDate: enrollmentStart!, endDate },
       });
       await tx.invoice.create({
         data: {
@@ -210,7 +298,9 @@ export class AppService {
           studentId: student.id,
           enrollmentId: enrollment.id,
           amount: Number(pkg.price) - Number(pkg.discount),
-          dueDate: joinedOn!,
+          paidAmount: 0,
+          outstandingAmount: Number(pkg.price) - Number(pkg.discount),
+          dueDate: enrollmentStart!,
           status: 'OPEN',
         },
       });
@@ -240,6 +330,9 @@ export class AppService {
       ? await this.prisma.package.findFirst({ where: { id: body.packageId, tenantId, archived: false } })
       : null;
     if (body.packageId && !pkg) throw new NotFoundException('Package not found');
+    const requestedStartDate = body.startDate
+      ? this.parsePlanDate(body.startDate)
+      : undefined;
     const updateData = {
         name: body.name,
         phone: body.phone,
@@ -250,22 +343,25 @@ export class AppService {
         followUpOn: body.followUpOn ? new Date(body.followUpOn) : undefined,
         notes: body.notes,
         whatsappConsent: body.whatsappConsent,
-        joinedOn: body.joinedOn ? new Date(body.joinedOn) : undefined,
+        joinedOn: body.joinedOn ? this.parsePlanDate(body.joinedOn) : undefined,
         lastPaidAt: body.lastPaidAt ? new Date(body.lastPaidAt) : body.lastPaidAt === null ? null : undefined,
         tenantId,
     };
     const currentPackageId = existing.enrollments[0]?.packageId;
-    if (!pkg || currentPackageId === pkg.id) {
+    const currentStartDate = existing.enrollments[0]?.startDate;
+    const startDateChanged = requestedStartDate && currentStartDate
+      ? requestedStartDate.toISOString().slice(0, 10) !== currentStartDate.toISOString().slice(0, 10)
+      : Boolean(requestedStartDate && !currentStartDate);
+    if (!pkg || (currentPackageId === pkg.id && !startDateChanged)) {
       return this.prisma.student.update({
         where: { id: studentId },
         data: updateData,
         include: { enrollments: { include: { package: true }, orderBy: { createdAt: 'desc' }, take: 1 } },
       });
     }
-    const startDate = new Date();
-    const endDate = new Date(startDate);
-    endDate.setDate(endDate.getDate() + pkg.durationDays);
-    return this.prisma.$transaction(async (tx) => {
+    const startDate = requestedStartDate ?? new Date();
+    const endDate = this.planEndDate(startDate, pkg.durationDays);
+    return this.tenantTransaction(tenantId, async (tx) => {
       const student = await tx.student.update({ where: { id: studentId }, data: { ...updateData, status: 'ACTIVE', joinedOn: existing.joinedOn ?? startDate } });
       const enrollment = await tx.enrollment.create({ data: { tenantId, studentId, packageId: pkg.id, startDate, endDate } });
       await tx.invoice.create({
@@ -274,6 +370,8 @@ export class AppService {
           studentId,
           enrollmentId: enrollment.id,
           amount: Number(pkg.price) - Number(pkg.discount),
+          paidAmount: 0,
+          outstandingAmount: Number(pkg.price) - Number(pkg.discount),
           dueDate: startDate,
           status: 'OPEN',
         },
@@ -287,43 +385,110 @@ export class AppService {
 
   async convertLead(id: string, studentId: string, body: Body) {
     const tenantId = await this.tenant(id);
-    const [student, pkg] = await Promise.all([
-      this.prisma.student.findFirst({ where: { id: studentId, tenantId } }),
-      this.prisma.package.findFirst({ where: { id: body.packageId, tenantId, archived: false } }),
-    ]);
+    const student = await this.prisma.student.findFirst({ where: { id: studentId, tenantId } });
     if (!student) throw new NotFoundException('Lead not found');
-    if (!pkg) throw new NotFoundException('Package not found');
+    const pkg = await this.studentPackage(tenantId, body.packageId);
     const now = new Date();
-    const endDate = new Date(now);
-    endDate.setDate(endDate.getDate() + pkg.durationDays);
+    const startDate = this.parsePlanDate(body.startDate, now);
+    const endDate = this.planEndDate(startDate, pkg.durationDays);
     const invoiceAmount = Number(pkg.price) - Number(pkg.discount);
     const paidAmount = Number(body.amountPaid ?? 0);
     if (!Number.isFinite(paidAmount) || paidAmount < 0 || paidAmount > invoiceAmount) {
       throw new BadRequestException('Amount paid must be between zero and the package price after discount');
     }
-    return this.prisma.$transaction(async (tx) => {
+    return this.tenantTransaction(tenantId, async (tx) => {
       const updatedStudent = await tx.student.update({
         where: { id: studentId },
         data: {
           status: 'ACTIVE',
-          joinedOn: now,
+          joinedOn: startDate,
           gender: body.gender ?? student.gender,
           lastPaidAt: body.lastPaidAt ? new Date(body.lastPaidAt) : paidAmount > 0 ? now : student.lastPaidAt,
         },
       });
       const enrollment = await tx.enrollment.create({
-        data: { tenantId, studentId, packageId: pkg.id, startDate: now, endDate },
+        data: { tenantId, studentId, packageId: pkg.id, startDate, endDate },
       });
       const invoice = await tx.invoice.create({
-        data: { tenantId, studentId, enrollmentId: enrollment.id, amount: invoiceAmount, dueDate: now, status: paidAmount >= invoiceAmount ? 'PAID' : paidAmount > 0 ? 'PARTIAL' : 'OPEN' },
+        data: {
+          tenantId,
+          studentId,
+          enrollmentId: enrollment.id,
+          amount: invoiceAmount,
+          paidAmount,
+          outstandingAmount: Math.max(0, invoiceAmount - paidAmount),
+          dueDate: startDate,
+          status: paidAmount >= invoiceAmount ? 'PAID' : paidAmount > 0 ? 'PARTIAL' : 'OPEN',
+        },
       });
       const payment = paidAmount > 0
         ? await tx.payment.create({
-          data: { tenantId, invoiceId: invoice.id, amount: paidAmount, method: body.method === 'UPI' ? 'UPI' : 'CASH', paidOn: body.lastPaidAt ? new Date(body.lastPaidAt) : now },
+          data: { tenantId, invoiceId: invoice.id, studentId, amount: paidAmount, method: body.method === 'UPI' ? 'UPI' : 'CASH', status: 'SUCCESSFUL', paidOn: body.lastPaidAt ? new Date(body.lastPaidAt) : now },
         })
         : null;
       return { student: updatedStudent, enrollment, invoice, payment };
     });
+  }
+
+  private parsePlanDate(value: unknown, fallback?: Date) {
+    if (value === undefined || value === null || value === '') {
+      if (fallback) return fallback;
+      throw new BadRequestException('Select a plan start date');
+    }
+    if (typeof value !== 'string' && !(value instanceof Date)) {
+      throw new BadRequestException('Plan start date is invalid');
+    }
+    const date = value instanceof Date ? new Date(value) : new Date(value);
+    if (
+      Number.isNaN(date.getTime())
+      || (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && date.toISOString().slice(0, 10) !== value)
+    ) {
+      throw new BadRequestException('Plan start date is invalid');
+    }
+    return date;
+  }
+
+  private planEndDate(startDate: Date, durationDays: number) {
+    return new Date(startDate.getTime() + durationDays * 24 * 60 * 60 * 1000);
+  }
+
+  private monthInTimezone(date: Date, timezone: string) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+    }).formatToParts(date);
+    const year = parts.find((part) => part.type === 'year')?.value;
+    const month = parts.find((part) => part.type === 'month')?.value;
+    return `${year}-${month}`;
+  }
+
+  private utcMonth(date: Date) {
+    return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+  }
+
+  private async studentPackage(tenantId: string, requestedPackageId: unknown) {
+    let packageId = typeof requestedPackageId === 'string' && requestedPackageId
+      ? requestedPackageId
+      : null;
+    if (!packageId) {
+      const availablePackages = await this.prisma.package.findMany({
+        where: { tenantId, archived: false },
+        orderBy: { createdAt: 'asc' },
+        take: 2,
+      });
+      if (availablePackages.length === 1) packageId = availablePackages[0].id;
+      else if (availablePackages.length === 0) {
+        throw new BadRequestException('Create a package before onboarding a student');
+      } else {
+        throw new BadRequestException('Select a package before onboarding a student');
+      }
+    }
+    const pkg = await this.prisma.package.findFirst({
+      where: { id: packageId, tenantId, archived: false },
+    });
+    if (!pkg) throw new NotFoundException('Package not found');
+    return pkg;
   }
 
   async deleteStudent(id: string, studentId: string) {
@@ -341,14 +506,30 @@ export class AppService {
 
   async createPackage(id: string, body: Body) {
     const tenantId = await this.tenant(id);
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const durationDays = Number(body.durationDays);
+    const price = Number(body.price);
+    const discount = Number(body.discount ?? 0);
+    if (!name || !Number.isInteger(durationDays) || durationDays <= 0) {
+      throw new BadRequestException('Package name and a positive duration are required');
+    }
+    if (!Number.isFinite(price) || price < 0 || !Number.isFinite(discount) || discount < 0 || discount > price) {
+      throw new BadRequestException('Package price and discount are invalid');
+    }
+    const billingCycle = ['MONTHLY', 'QUARTERLY', 'YEARLY', 'CUSTOM'].includes(String(body.billingCycle).toUpperCase())
+      ? String(body.billingCycle).toUpperCase()
+      : 'CUSTOM';
     return this.prisma.package.create({
       data: {
         tenantId,
-        name: body.name,
-        durationDays: Number(body.durationDays),
-        price: Number(body.price),
-        discount: Number(body.discount ?? 0),
-        archived: body.archived ?? false,
+        name,
+        description: typeof body.description === 'string' ? body.description : null,
+        durationDays,
+        price,
+        discount,
+        billingCycle: billingCycle as any,
+        isActive: body.isActive !== false && body.archived !== true,
+        archived: body.archived ?? body.isActive === false,
       },
     });
   }
@@ -358,6 +539,12 @@ export class AppService {
     if (!await this.prisma.package.findFirst({ where: { id: packageId, tenantId }, select: { id: true } })) {
       throw new NotFoundException('Package not found');
     }
+    const billingCycle = body.billingCycle
+      ? String(body.billingCycle).toUpperCase()
+      : undefined;
+    if (billingCycle && !['MONTHLY', 'QUARTERLY', 'YEARLY', 'CUSTOM'].includes(billingCycle)) {
+      throw new BadRequestException('Billing cycle is invalid');
+    }
     return this.prisma.package.update({
       where: { id: packageId },
       data: {
@@ -366,7 +553,10 @@ export class AppService {
         durationDays: body.durationDays ? Number(body.durationDays) : undefined,
         price: body.price ? Number(body.price) : undefined,
         discount: body.discount !== undefined ? Number(body.discount) : undefined,
-        archived: body.archived,
+        description: body.description,
+        billingCycle: billingCycle as any,
+        isActive: body.isActive,
+        archived: body.archived ?? (body.isActive !== undefined ? !body.isActive : undefined),
       },
     });
   }
@@ -378,7 +568,7 @@ export class AppService {
     }
     return this.prisma.package.update({
       where: { id: packageId },
-      data: { tenantId, archived: true },
+      data: { tenantId, archived: true, isActive: false },
     });
   }
 
@@ -390,17 +580,25 @@ export class AppService {
     ]);
     if (!pkg) throw new NotFoundException('Package not found');
     if (!student) throw new NotFoundException('Student not found');
-    const startDate = body.startDate ? new Date(body.startDate) : new Date();
-    const endDate = new Date(startDate);
-    endDate.setDate(endDate.getDate() + pkg.durationDays);
+    const startDate = this.parsePlanDate(body.startDate, new Date());
+    const endDate = this.planEndDate(startDate, pkg.durationDays);
     const amount = Number(pkg.price) - Number(pkg.discount);
-    return this.prisma.$transaction(async (tx) => {
+    return this.tenantTransaction(tenantId, async (tx) => {
       const enrollment = await tx.enrollment.create({
         data: { tenantId, studentId: body.studentId, packageId: pkg.id, startDate, endDate },
       });
       await tx.student.update({ where: { id: body.studentId }, data: { tenantId, status: 'ACTIVE', joinedOn: startDate } });
       const invoice = await tx.invoice.create({
-        data: { tenantId, studentId: body.studentId, enrollmentId: enrollment.id, amount, dueDate: startDate, status: 'OPEN' },
+        data: {
+          tenantId,
+          studentId: body.studentId,
+          enrollmentId: enrollment.id,
+          amount,
+          paidAmount: 0,
+          outstandingAmount: amount,
+          dueDate: startDate,
+          status: 'OPEN',
+        },
       });
       return { enrollment, invoice };
     });
@@ -424,22 +622,23 @@ export class AppService {
 
   async createPayment(id: string, body: Body) {
     const tenantId = await this.tenant(id);
-    return this.prisma.$transaction(async (tx) => {
+    return this.tenantTransaction(tenantId, async (tx) => {
       const invoice = await tx.invoice.findFirst({ where: { id: body.invoiceId, tenantId }, include: { payments: true } });
       if (!invoice) throw new NotFoundException('Invoice not found');
-      const paid = invoice.payments.reduce((total, payment) => total + Number(payment.amount), 0);
+      const paid = invoice.payments.reduce((total: number, payment: any) => total + Number(payment.amount), 0);
       const amount = Number(body.amount);
       if (!Number.isFinite(amount) || amount <= 0 || amount > Number(invoice.amount) - paid) {
         throw new BadRequestException('Payment amount must be greater than zero and cannot exceed the outstanding balance');
       }
       const paidOn = body.paidOn ? new Date(body.paidOn) : new Date();
       const payment = await tx.payment.create({
-        data: { tenantId, invoiceId: invoice.id, amount, method: body.method === 'UPI' ? 'UPI' : 'CASH', paidOn },
+        data: { tenantId, invoiceId: invoice.id, studentId: invoice.studentId, amount, method: body.method === 'UPI' ? 'UPI' : 'CASH', status: 'SUCCESSFUL', paidOn },
       });
       const balance = Math.max(0, Number(invoice.amount) - paid - amount);
+      const paidAmount = paid + amount;
       await tx.invoice.update({
         where: { id: invoice.id },
-        data: { status: balance === 0 ? 'PAID' : 'PARTIAL' },
+        data: { paidAmount, outstandingAmount: balance, status: balance === 0 ? 'PAID' : 'PARTIAL' },
       });
       await tx.student.update({ where: { id: invoice.studentId }, data: { lastPaidAt: paidOn } });
       return { payment, balance };
@@ -467,8 +666,21 @@ export class AppService {
 
   async updateExpense(id: string, expenseId: string, body: Body) {
     const tenantId = await this.tenant(id);
-    if (!await this.prisma.expense.findFirst({ where: { id: expenseId, tenantId }, select: { id: true } })) {
+    const [existing, tenant] = await Promise.all([
+      this.prisma.expense.findFirst({ where: { id: expenseId, tenantId }, select: { id: true, spentOn: true } }),
+      this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { timezone: true } }),
+    ]);
+    if (!existing) {
       throw new NotFoundException('Expense not found');
+    }
+    const timezone = tenant?.timezone ?? 'Asia/Kolkata';
+    const currentMonth = this.monthInTimezone(new Date(), timezone);
+    if (this.utcMonth(existing.spentOn) !== currentMonth) {
+      throw new BadRequestException('Only expenses from the current month can be edited');
+    }
+    const spentOn = body.spentOn ? new Date(body.spentOn) : undefined;
+    if (spentOn && (!Number.isFinite(spentOn.getTime()) || this.utcMonth(spentOn) !== currentMonth)) {
+      throw new BadRequestException('An expense date must remain in the current month');
     }
     return this.prisma.expense.update({
       where: { id: expenseId },
@@ -476,7 +688,7 @@ export class AppService {
         tenantId,
         category: body.category,
         amount: body.amount !== undefined ? Number(body.amount) : undefined,
-        spentOn: body.spentOn ? new Date(body.spentOn) : undefined,
+        spentOn,
         recurring: body.recurring,
         receipt: body.receipt,
       },
@@ -615,6 +827,11 @@ export class AppService {
 
   async updateTenant(id: string, body: Body) {
     const tenantId = await this.tenant(id);
+    if (body.onboardingComplete) {
+      if (typeof body.name !== 'string' || !body.name.trim() || typeof body.phone !== 'string' || !body.phone.trim()) {
+        throw new BadRequestException('Gym name and contact phone are required to finish setup');
+      }
+    }
     if (body.logo !== undefined && body.logo !== null) {
       const match = typeof body.logo === 'string'
         ? body.logo.match(/^data:image\/(png|jpeg);base64,([A-Za-z0-9+/]+=*)$/)
@@ -633,9 +850,11 @@ export class AppService {
       where: { id: tenantId },
       data: {
         name: body.name,
+        phone: body.phone,
         logo: body.logo,
         timezone: body.timezone,
         plan: body.plan,
+        onboardingCompletedAt: body.onboardingComplete ? new Date() : undefined,
       },
     });
   }

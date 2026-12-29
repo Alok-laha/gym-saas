@@ -29,7 +29,18 @@
 
 ```bash
 $ npm install
+$ cp .env.example .env
+$ npx prisma generate
+$ npx prisma migrate deploy
 ```
+
+### Authentication and gym setup
+
+Set `RESEND_API_KEY` and a sender address verified by Resend. Set independent, randomly generated `JWT_SECRET` and `JWT_REFRESH_SECRET` values of at least 32 bytes; production refuses to issue tokens without them. For local development, set stable values too so signing in remains valid across backend restarts. Keep `.env` private.
+
+For local testing when Resend cannot deliver because the sender domain is not verified, run `NODE_ENV=development OTP_TRANSPORT=console npm run start:dev`. The backend prints the randomly generated, ten-minute OTP to its terminal (not the API response) and binds only to `127.0.0.1`. Startup is rejected unless `NODE_ENV` is exactly `development`; never set it in production. Switch `OTP_TRANSPORT` back to `resend` after verifying the sender domain.
+
+Owners register with a name, email, and password. Email domains are checked before registration and sign-in; a one-time email code is required after registration and on every login. Access JWT cookies expire after 24 hours; refresh JWT cookies expire after 48 hours. The first verified login is directed to gym details setup. Tenant APIs take the gym identity only from the verified session, not a request header.
 
 ## Compile and run the project
 

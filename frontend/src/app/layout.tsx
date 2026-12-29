@@ -8,8 +8,8 @@ const geistSans = Geist({
 });
 
 export const metadata: Metadata = {
-  title: "IronCore Gym",
-  description: "Gym SaaS management platform",
+  title: "Gymflow | Gym management",
+  description: "A clear workspace for gym members, packages, billing, and operations.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

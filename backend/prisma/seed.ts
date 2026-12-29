@@ -9,12 +9,6 @@ async function main() {
     update: { name: 'IronCore Fitness' },
   });
 
-  await prisma.user.upsert({
-    where: { cognitoId: 'demo-owner' },
-    create: { tenantId: tenant.id, cognitoId: 'demo-owner', name: 'Rahul Kapoor', email: 'owner@ironcore.demo', role: 'OWNER' },
-    update: {},
-  });
-
   const packages = await Promise.all([
     prisma.package.upsert({
       where: { tenantId_name: { tenantId: tenant.id, name: 'Premium 12M' } },

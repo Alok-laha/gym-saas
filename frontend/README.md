@@ -1,5 +1,11 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## Gymflow setup
+
+Copy `.env.example` to `.env.local` and set `NEXT_PUBLIC_API_URL` to the backend origin. The public home, signup, sign-in, email verification, and gym onboarding routes use the NestJS backend. Authenticated workspace APIs use HTTP-only JWT cookies issued by the backend.
+
+The backend defaults to port `3000` and allows the frontend from port `3001`; run Next.js with `npm run dev -- --port 3001` unless you configure `FRONTEND_URL` on the backend.
+
 ## Getting Started
 
 First, run the development server:
