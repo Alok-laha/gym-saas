@@ -15,13 +15,17 @@ async function bootstrap() {
   const app = await NestFactory.create(AppModule, { bodyParser: false });
   app.use(json({ limit: '3mb' }));
   app.enableCors({
-    origin: process.env.FRONTEND_URL ?? 'http://localhost:3001',
+    origin: [
+      process.env.FRONTEND_URL ??
+      'http://localhost:3000',
+    ],
     credentials: true,
   });
-  if (otpTransport === 'console') {
-    await app.listen(process.env.PORT ?? 3000, '127.0.0.1');
-  } else {
-    await app.listen(process.env.PORT ?? 3000);
-  }
+  const port = Number(process.env.PORT ?? 8080);
+  const host = '0.0.0.0';
+    // process.env.HOST ??
+    // (otpTransport === 'console' ? '127.0.0.1' : '0.0.0.0');
+
+  await app.listen(port, host);
 }
 await bootstrap();

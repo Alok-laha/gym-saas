@@ -18,6 +18,7 @@ import { api, apiFetch } from "@/lib/api";
 import { useDebouncedValue } from "@/lib/useDebouncedValue";
 import { ConfirmDialog, FormField, Modal } from "@/components/forms";
 import Landing from "@/components/landing";
+import { InstallAppButton } from "@/components/pwa-install";
 
 type Section = "Dashboard" | "Students" | "Future leads" | "Packages" | "Memberships" | "Billing" | "Earnings" | "Expenses" | "Equipment" | "Reports" | "Settings";
 
@@ -205,6 +206,7 @@ function HomeContent() {
       <section className="content">
         <header className="topbar">
           <button className="menu-button" onClick={() => setMenuOpen(true)}><Menu size={20} /></button>
+          <InstallAppButton />
           <div className="topbar-account"><div className="owner-avatar">{currentUser.name.split(/\s+/).map((part)=>part[0]).slice(0,2).join("").toUpperCase()}</div><div className="owner-identity"><strong>{currentUser.name}</strong><span>{currentUser.email}</span></div><button className="secondary signout-button" onClick={signOut}>Sign out</button></div>
         </header>
 

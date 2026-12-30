@@ -70,16 +70,50 @@ $ npm run test:cov
 
 ## Deployment
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+### Build and run the Docker image locally
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+Run these commands from the `backend` directory:
 
 ```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+docker build -t gym-saas-backend:local .
+docker run --rm -p 127.0.0.1:8080:8080 \
+  -e PORT=8080 \
+  -e NODE_ENV=development \
+  -e OTP_TRANSPORT=console \
+  -e HOST=0.0.0.0 \
+  --env-file .env \
+  gym-saas-backend:local
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+For local Docker testing with console-delivered OTPs, the explicit `-e` values override settings in the env file. `HOST=0.0.0.0` lets Docker forward requests into the container; the default console mode outside Docker still binds to localhost. Console OTPs are for local testing only. The `.env` file must contain the required values; do not copy it into the image or commit it. Set the database hostname to `host.docker.internal` so the container can reach PostgreSQL on the host.
+
+### Deploy to Google Cloud Run
+
+Create an Artifact Registry Docker repository and authenticate Docker with Google Cloud, then build and push the image from the `backend` directory:
+
+```bash
+docker build -t REGION-docker.pkg.dev/PROJECT_ID/REPOSITORY/gym-saas-backend:latest .
+docker push REGION-docker.pkg.dev/PROJECT_ID/REPOSITORY/gym-saas-backend:latest
+```
+
+In Cloud Run, create a service from that image and configure:
+
+- Container port: `8080` (Cloud Run also supplies `PORT` at runtime).
+- Environment: `NODE_ENV=production` and `FRONTEND_URL` set to the deployed frontend origin.
+- Secret Manager-backed environment variables: `DATABASE_URL`, `JWT_SECRET`, `JWT_REFRESH_SECRET`, `RESEND_API_KEY`, and `RESEND_FROM_EMAIL`. Grant the Cloud Run service identity access to those secrets. Use separate random JWT secrets of at least 32 bytes.
+- Database connectivity: ensure the configured PostgreSQL service is reachable from Cloud Run (for Cloud SQL, configure the service's Cloud SQL connection).
+- Ingress/authentication: choose whether the API should be publicly reachable based on how the frontend calls it.
+
+Apply pending database migrations before routing traffic to the new revision, for example from a trusted deployment environment with production `DATABASE_URL` set:
+
+```bash
+npm install
+npx prisma migrate deploy
+```
+
+The billing scheduler runs an in-process hourly timer. Cloud Run may scale the service to zero, pausing that timer, and multiple instances may run it concurrently. Do not rely on it for durable or exactly-once scheduled work; move scheduled processing to a Cloud Scheduler-triggered Cloud Run Job before depending on it in production.
+
+Cloud Run's pay-as-you-go billing is based on configured CPU/memory and request/instance activity. For request-based billing, set minimum instances to zero if scale-to-zero is desired; this does not change the need to run scheduled work separately.
 
 ## Observability
 

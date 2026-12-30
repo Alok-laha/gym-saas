@@ -1,0 +1,18 @@
+{
+  "name": "Gymflow | Gym management",
+  "short_name": "Gymflow",
+  "description": "A clear workspace for gym members, packages, billing, and operations.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#fbfaf8",
+  "theme_color": "#c2410c",
+  "icons": [
+    {
+      "src": "/gym-placeholder.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

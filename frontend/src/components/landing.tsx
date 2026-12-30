@@ -10,6 +10,7 @@ import {
   Package,
   Users,
 } from "lucide-react";
+import { HomeInstallPrompt } from "@/components/pwa-install";
 
 const features = [
   {
@@ -53,6 +54,8 @@ export default function Landing() {
           <Link className="primary" href="/signup">Get started <ArrowRight size={16}/></Link>
         </div>
       </header>
+
+      <HomeInstallPrompt />
 
       <section className="landing-hero">
         <div className="landing-copy">
